@@ -47,7 +47,7 @@ func fakeVLLM(t *testing.T, gotPrompt *string) *httptest.Server {
 func connect(t *testing.T, baseURL string) *mcp.ClientSession {
 	t.Helper()
 	ctx := context.Background()
-	srv := New(llm.New(llm.Config{BaseURL: baseURL}))
+	srv := New(llm.New(llm.Config{BaseURL: baseURL}), Config{Root: t.TempDir()})
 	st, ct := mcp.NewInMemoryTransports()
 	if _, err := srv.Connect(ctx, st, nil); err != nil {
 		t.Fatal(err)
