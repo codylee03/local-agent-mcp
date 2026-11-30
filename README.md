@@ -2,12 +2,25 @@
 
 An MCP server that lets Claude Code delegate simple or high-volume subtasks to a local LLM served by [vLLM](https://github.com/vllm-project/vllm).
 
-Status: step 1 of the plan. One tool, `delegate_task`, sends a self-contained task to the local model and returns its answer. A tool-using agent loop, task-specific tools and delegation guidance come next.
+Status: step 2 of the plan. Besides a plain `delegate_task`, three agent tools (`summarize`, `search_code`, `generate_tests`) run a tool-calling loop on the local model, which reads, searches and (for tests) writes files in the project itself. Delegation guidance for Claude Code comes next.
+
+## How it works
+
+```
+Claude Code ──MCP──▶ local-agent-mcp ──OpenAI API──▶ vLLM
+                         │  ▲
+                         ▼  │ tool results
+                  read_file · list_dir · grep · write_file · run_command
+                  (sandboxed to the project directory)
+```
+
+Each agent tool sends the task to the model with a set of internal tools. The model calls tools, sees their output and repeats until it answers or hits `AGENT_MAX_STEPS`; at the limit it is asked for a final answer and the result is marked `stopped_early`.
 
 ## Requirements
 
 - Go 1.25+
-- A running vLLM server with its OpenAI-compatible API (for example `vllm serve <model>`)
+- A running vLLM server with its OpenAI-compatible API. The agent tools need tool calling enabled, e.g.
+  `vllm serve <model> --enable-auto-tool-choice --tool-call-parser hermes` (pick the parser for your model).
 
 ## Build
 
@@ -26,6 +39,12 @@ All settings are environment variables.
 | `VLLM_API_KEY` | `EMPTY` | Value of vLLM's `--api-key`, if set |
 | `VLLM_MAX_TOKENS` | `4096` | Max generated tokens per call |
 | `VLLM_TIMEOUT_SECONDS` | `300` | Per-call timeout |
+| `VLLM_ENABLE_THINKING` | `false` | Sets the chat template's `enable_thinking` (Qwen3 and similar); off is faster for simple tasks |
+| `AGENT_ROOT` | current directory | Project directory the agent may access |
+| `AGENT_MAX_STEPS` | `15` | Model calls per agent run |
+| `AGENT_ALLOWED_COMMANDS` | `go test,go vet,go build,npm test,npx jest,npx vitest,pytest,python -m pytest,cargo test,make test` | Comma-separated command prefixes `run_command` accepts |
+
+Claude Code starts stdio MCP servers in the project directory, so `AGENT_ROOT` normally needs no setting.
 
 ## Add to Claude Code
 
@@ -47,7 +66,23 @@ Add `-s user` to make it available in every project.
 | `task` | yes | What the local model should do |
 | `context` | no | Text, code or data the task needs; the local model sees nothing else |
 
-Returns the answer as text, plus structured output with `model`, `prompt_tokens`, `completion_tokens` and `duration_ms`.
+Single model call with no tools. Returns the answer as text, plus structured output with `model`, `prompt_tokens`, `completion_tokens` and `duration_ms`.
+
+### Agent tools
+
+| Tool | Arguments | Internal tools |
+| --- | --- | --- |
+| `summarize` | `paths` and/or `text`, optional `focus` | read_file, list_dir, grep |
+| `search_code` | `query`, optional `path` | read_file, list_dir, grep |
+| `generate_tests` | `target`, optional `instructions`, `test_command` | all, including write_file and run_command |
+
+All return the answer as text plus structured output: `answer`, `model`, `steps`, `stopped_early`, `files_read`, `files_written`, `commands_run`, token counts and `duration_ms`.
+
+### Sandbox
+
+- Paths are resolved inside the project root; `..` cannot climb out and symlinks pointing outside are refused.
+- `.git`, `node_modules`, `vendor`, `.venv`, `dist`, `build`, `target`, `bin` are skipped when listing and searching.
+- `run_command` runs without a shell, rejects shell syntax, and only accepts the allow-listed prefixes.
 
 ## Test
 
@@ -56,3 +91,12 @@ go test ./...
 ```
 
 The tests use a fake vLLM HTTP server, so they need no GPU.
+
+To try a tool against your real vLLM without Claude Code:
+
+```sh
+go build -o bin/local-agent-mcp ./cmd/local-agent-mcp
+go run ./cmd/mcp-call search_code '{"query":"where is the agent loop"}'
+```
+
+Server logs, including each internal tool call, go to stderr.
