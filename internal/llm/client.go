@@ -1,0 +1,106 @@
+// Package llm wraps the OpenAI-compatible API exposed by vLLM.
+package llm
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/openai/openai-go"
+	"github.com/openai/openai-go/option"
+)
+
+// Config holds connection settings for the vLLM server.
+type Config struct {
+	BaseURL   string        // e.g. http://localhost:8000/v1
+	APIKey    string        // vLLM --api-key value; any string if unset on the server
+	Model     string        // model name; auto-detected from /models when empty
+	MaxTokens int64         // upper bound on generated tokens per request
+	Timeout   time.Duration // per-request timeout
+}
+
+// Client talks to a single vLLM endpoint.
+type Client struct {
+	api openai.Client
+	cfg Config
+}
+
+// Result is the outcome of one completion.
+type Result struct {
+	Content          string
+	Model            string
+	PromptTokens     int64
+	CompletionTokens int64
+	Duration         time.Duration
+}
+
+// New creates a client. It does not contact the server.
+func New(cfg Config) *Client {
+	if cfg.APIKey == "" {
+		cfg.APIKey = "EMPTY"
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 5 * time.Minute
+	}
+	api := openai.NewClient(
+		option.WithBaseURL(cfg.BaseURL),
+		option.WithAPIKey(cfg.APIKey),
+		option.WithMaxRetries(1),
+	)
+	return &Client{api: api, cfg: cfg}
+}
+
+// Model returns the configured model, asking the server for its first model
+// when none was configured.
+func (c *Client) Model(ctx context.Context) (string, error) {
+	if c.cfg.Model != "" {
+		return c.cfg.Model, nil
+	}
+	page, err := c.api.Models.List(ctx)
+	if err != nil {
+		return "", fmt.Errorf("list models at %s: %w", c.cfg.BaseURL, err)
+	}
+	if len(page.Data) == 0 {
+		return "", errors.New("vLLM server reports no models; set VLLM_MODEL")
+	}
+	c.cfg.Model = page.Data[0].ID
+	return c.cfg.Model, nil
+}
+
+// Complete sends a system and user prompt and returns the reply text.
+func (c *Client) Complete(ctx context.Context, system, user string) (*Result, error) {
+	model, err := c.Model(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
+	defer cancel()
+
+	params := openai.ChatCompletionNewParams{
+		Model: model,
+		Messages: []openai.ChatCompletionMessageParamUnion{
+			openai.SystemMessage(system),
+			openai.UserMessage(user),
+		},
+	}
+	if c.cfg.MaxTokens > 0 {
+		params.MaxTokens = openai.Int(c.cfg.MaxTokens)
+	}
+
+	start := time.Now()
+	resp, err := c.api.Chat.Completions.New(ctx, params)
+	if err != nil {
+		return nil, fmt.Errorf("chat completion: %w", err)
+	}
+	if len(resp.Choices) == 0 {
+		return nil, errors.New("chat completion returned no choices")
+	}
+	return &Result{
+		Content:          resp.Choices[0].Message.Content,
+		Model:            resp.Model,
+		PromptTokens:     resp.Usage.PromptTokens,
+		CompletionTokens: resp.Usage.CompletionTokens,
+		Duration:         time.Since(start),
+	}, nil
+}
