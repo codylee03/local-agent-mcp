@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/openai/openai-go"
@@ -97,7 +98,7 @@ func (c *Client) Complete(ctx context.Context, system, user string) (*Result, er
 		return nil, errors.New("chat completion returned no choices")
 	}
 	return &Result{
-		Content:          resp.Choices[0].Message.Content,
+		Content:          strings.TrimSpace(resp.Choices[0].Message.Content),
 		Model:            resp.Model,
 		PromptTokens:     resp.Usage.PromptTokens,
 		CompletionTokens: resp.Usage.CompletionTokens,

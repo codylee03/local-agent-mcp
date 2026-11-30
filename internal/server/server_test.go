@@ -38,7 +38,7 @@ func fakeVLLM(t *testing.T, gotPrompt *string) *httptest.Server {
 		*gotPrompt = req.Messages[len(req.Messages)-1].Content
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"id":"c1","object":"chat.completion","created":0,"model":"fake-model",
-			"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"SUMMARY"}}],
+			"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"\n\nSUMMARY\n"}}],
 			"usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}}`))
 	})
 	return httptest.NewServer(mux)
