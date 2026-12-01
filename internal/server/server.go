@@ -5,6 +5,9 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
+
+	"github.com/openai/openai-go"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -109,9 +112,26 @@ func (h *handlers) delegate(ctx context.Context, _ *mcp.CallToolRequest, in Dele
 	if in.Context != "" {
 		user += "\n\n<context>\n" + in.Context + "\n</context>"
 	}
-	res, err := h.llm.Complete(ctx, delegateSystem, user+confidenceReminder)
+	user += confidenceReminder
+	res, err := h.llm.Complete(ctx, delegateSystem, user)
 	if err != nil {
 		return errorResult("local LLM call failed: " + err.Error()), DelegateOutput{}, nil
+	}
+	if missingConfidence(res.Content) {
+		// Same recovery as the agent tools: ask once for just the rating.
+		start := time.Now()
+		resp, err := h.llm.Chat(ctx, []openai.ChatCompletionMessageParamUnion{
+			openai.SystemMessage(delegateSystem),
+			openai.UserMessage(user),
+			openai.AssistantMessage(res.Content),
+			openai.UserMessage(confidenceFollowUp),
+		}, nil)
+		if err == nil {
+			res.Content += "\n" + llm.CleanAnswer(resp.Choices[0].Message.Content)
+			res.PromptTokens += resp.Usage.PromptTokens
+			res.CompletionTokens += resp.Usage.CompletionTokens
+			res.Duration += time.Since(start)
+		}
 	}
 	answer, conf, note := parseConfidence(res.Content)
 	out := DelegateOutput{

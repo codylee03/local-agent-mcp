@@ -38,7 +38,7 @@ func fakeVLLM(t *testing.T, gotPrompt *string) *httptest.Server {
 		*gotPrompt = req.Messages[len(req.Messages)-1].Content
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"id":"c1","object":"chat.completion","created":0,"model":"fake-model",
-			"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"\n\nSUMMARY\n"}}],
+			"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"\n\nSUMMARY\nCONFIDENCE: medium - ok\n"}}],
 			"usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}}`))
 	})
 	return httptest.NewServer(mux)
@@ -77,7 +77,7 @@ func TestDelegateTask(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("tool error: %v", res.Content[0].(*mcp.TextContent).Text)
 	}
-	if got := res.Content[0].(*mcp.TextContent).Text; got != "SUMMARY\n\n[local-agent confidence=unknown]" {
+	if got := res.Content[0].(*mcp.TextContent).Text; got != "SUMMARY\n\n[local-agent confidence=medium]" {
 		t.Errorf("text = %q", got)
 	}
 	if !strings.Contains(prompt, "Summarize this") || !strings.Contains(prompt, "<context>\nsome long text\n</context>") {

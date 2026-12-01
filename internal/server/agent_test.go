@@ -223,3 +223,22 @@ func TestMissingConfidenceIsRequested(t *testing.T) {
 		t.Errorf("task lacks confidence reminder: %q", task)
 	}
 }
+
+func TestDelegateMissingConfidenceIsRequested(t *testing.T) {
+	cs, sv, _ := agentSession(t, []string{
+		answer("fix(client): add timeout"),
+		answer("CONFIDENCE: high - simple diff"),
+	}, 10)
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "delegate_task", Arguments: map[string]any{"task": "commit message", "context": "diff"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(res.StructuredContent)
+	var out DelegateOutput
+	json.Unmarshal(b, &out)
+	if out.Answer != "fix(client): add timeout" || out.Confidence != "high" || len(sv.requests) != 2 {
+		t.Errorf("out = %+v, requests = %d", out, len(sv.requests))
+	}
+}
