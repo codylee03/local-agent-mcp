@@ -77,6 +77,8 @@ Single model call with no tools. Returns the answer as text, plus structured out
 | `search_code` | `query`, optional `path` | read_file, list_dir, grep |
 | `generate_tests` | `target`, optional `instructions`, `test_command` | all, including write_file and run_command |
 
+Every tool, and every `run_parallel` task, also takes an optional `think` boolean that overrides `VLLM_ENABLE_THINKING` for that call, so Claude can turn thinking on only where it helps (for example when retrying a low-confidence result). The footer and the `thinking` output field show which mode ran.
+
 All return the answer as text plus structured output: `answer`, `model`, `steps`, `stopped_early`, `files_read`, `files_written`, `commands_run`, token counts and `duration_ms`.
 
 ### `run_parallel` and running agents at the same time
@@ -133,7 +135,7 @@ go run ./cmd/mcp-call search_code '{"query":"where is the agent loop"}'
 
 `mcp-call` calls `run_parallel` the same way, with a `tasks` list.
 
-Server logs, including each internal tool call, go to stderr.
+Add `-v` to also see the server's logs, including each internal tool call (`go run ./cmd/mcp-call -v search_code ...`). Claude Code never shows these logs to the model.
 
 ## Evaluate
 

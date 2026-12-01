@@ -26,4 +26,5 @@ Always check the result:
 - `confidence=low` or `stopped_early=true`: treat it as a lead only.
 - Open `search_code` locations before editing them.
 - Read every file in `files_written` and run the tests yourself before keeping `generate_tests` output.
+- Pass `think: true` when retrying a low-confidence or stopped-early result, or for conceptual searches and whole-package summaries; leave it off for lookups, routine tests and text conversions (much slower, no more accurate there).
 - If the local agent fails or is unreachable, do the task yourself and mention it briefly.

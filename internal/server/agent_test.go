@@ -263,3 +263,42 @@ func TestThinkingPerTool(t *testing.T) {
 		}
 	}
 }
+
+func TestThinkArgumentOverridesDefault(t *testing.T) {
+	cs, sv, _ := agentSession(t, []string{
+		answer("summary\nCONFIDENCE: high - read it"),
+		answer("pkg/config.go:3\nCONFIDENCE: high - grepped"),
+		answer("text\nCONFIDENCE: high - easy"),
+		answer("text\nCONFIDENCE: high - easy"),
+	}, 10, "summarize")
+
+	off := callAgent(t, cs, "summarize", map[string]any{"paths": []string{"pkg"}, "think": false})
+	on := callAgent(t, cs, "search_code", map[string]any{"query": "ParseConfig", "think": true})
+	if off.Thinking || !on.Thinking {
+		t.Errorf("thinking reported: summarize=%v search_code=%v", off.Thinking, on.Thinking)
+	}
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "delegate_task", Arguments: map[string]any{"task": "x", "think": true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text := res.Content[0].(*mcp.TextContent).Text; !strings.HasSuffix(text, "thinking=true]") {
+		t.Errorf("delegate footer = %q", text)
+	}
+	// run_parallel passes think through to each task.
+	if _, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "run_parallel", Arguments: map[string]any{"tasks": []any{
+			map[string]any{"tool": "delegate_task", "arguments": map[string]any{"task": "y", "think": true}},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for i, want := range []bool{false, true, true, true} {
+		kw := sv.requests[i]["chat_template_kwargs"].(map[string]any)
+		if kw["enable_thinking"] != want {
+			t.Errorf("request %d enable_thinking = %v, want %v", i, kw["enable_thinking"], want)
+		}
+	}
+}

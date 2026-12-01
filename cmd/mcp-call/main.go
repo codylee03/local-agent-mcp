@@ -2,11 +2,13 @@
 // tool and prints the result. It is a smoke-test helper, e.g.:
 //
 //	go run ./cmd/mcp-call search_code '{"query":"where is ParseConfig defined"}'
+//	go run ./cmd/mcp-call -v search_code '{"query":"..."}'   # also show server logs
 package main
 
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"log"
 	"os"
@@ -17,12 +19,15 @@ import (
 
 func main() {
 	log.SetFlags(0)
-	if len(os.Args) < 2 {
-		log.Fatal("usage: mcp-call <tool> ['<json arguments>']   (set SERVER to the server binary, default bin/local-agent-mcp)")
+	verbose := flag.Bool("v", false, "show server logs, including each tool the agent calls")
+	flag.Parse()
+	if flag.NArg() < 1 {
+		log.Fatal("usage: mcp-call [-v] <tool> ['<json arguments>']   (set SERVER to the server binary, default bin/local-agent-mcp)")
 	}
+	tool := flag.Arg(0)
 	args := map[string]any{}
-	if len(os.Args) > 2 {
-		if err := json.Unmarshal([]byte(os.Args[2]), &args); err != nil {
+	if flag.NArg() > 1 {
+		if err := json.Unmarshal([]byte(flag.Arg(1)), &args); err != nil {
 			log.Fatalf("arguments must be a JSON object: %v", err)
 		}
 	}
@@ -31,7 +36,9 @@ func main() {
 		bin = "bin/local-agent-mcp"
 	}
 	cmd := exec.Command(bin)
-	cmd.Stderr = os.Stderr // server logs, including each tool the agent calls
+	if *verbose {
+		cmd.Stderr = os.Stderr // server logs, including each tool the agent calls
+	}
 
 	ctx := context.Background()
 	cs, err := mcp.NewClient(&mcp.Implementation{Name: "mcp-call", Version: "0"}, nil).
@@ -41,7 +48,7 @@ func main() {
 	}
 	defer cs.Close()
 
-	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: os.Args[1], Arguments: args})
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -52,7 +59,7 @@ func main() {
 	}
 	if res.StructuredContent != nil {
 		b, _ := json.MarshalIndent(res.StructuredContent, "", "  ")
-		fmt.Fprintf(os.Stderr, "\n--- structured ---\n%s\n", b)
+		fmt.Printf("\n--- structured ---\n%s\n", b)
 	}
 	if res.IsError {
 		os.Exit(1)

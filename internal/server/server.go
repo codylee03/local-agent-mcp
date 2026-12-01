@@ -66,11 +66,16 @@ Do it yourself when:
 - the user asked you specifically to do it, or the result goes straight to the user without review
 
 After every call, check the result before using it. Each result ends with a line like
-[local-agent confidence=medium steps=5 stopped_early=false files_read=2 files_written=0]
+[local-agent confidence=medium steps=5 stopped_early=false files_read=2 files_written=0 thinking=false]
 - confidence=low or stopped_early=true: treat the answer as a lead only; verify it yourself or redo the task.
 - search_code: open the reported locations before editing them.
 - summarize: confirm any claim you will act on.
-- generate_tests: read every file in files_written and run the tests yourself before keeping them.`
+- generate_tests: read every file in files_written and run the tests yourself before keeping them.
+
+Thinking: every tool (and every run_parallel task) takes an optional "think" argument. true makes the local model reason before answering: more thorough, 2-5x slower. Omit it to use the server default (normally on for summarize, off for the rest).
+- Set think=true when: an earlier result for the same question came back low confidence, stopped early or wrong; a summary must cover a whole package's public API; a search question is conceptual ("how does X decide Y") rather than a lookup.
+- Set think=false or omit it for: simple lookups, routine test writing, text conversions. In evaluation thinking made these much slower without making them more accurate.
+- Retrying a weak result with think=true is usually cheaper than redoing the work yourself.`
 
 type handlers struct {
 	llm *llm.Client
@@ -82,9 +87,15 @@ type handlers struct {
 	dirLocks *keyedLocks           // generate_tests runs per target directory
 }
 
-// clientFor returns the vLLM client configured for one tool.
-func (h *handlers) clientFor(tool string) *llm.Client {
-	return h.llm.WithThinking(h.cfg.ThinkingTools[tool])
+// clientFor returns the vLLM client for one call. think, when set by the
+// caller, overrides the tool's configured default. It also reports whether
+// thinking ended up on.
+func (h *handlers) clientFor(tool string, think *bool) (*llm.Client, bool) {
+	on := h.cfg.ThinkingTools[tool]
+	if think != nil {
+		on = *think
+	}
+	return h.llm.WithThinking(on), on
 }
 
 // ---- delegate_task: single call, no tools ----
@@ -107,6 +118,7 @@ If the context is insufficient to complete the task, say so plainly instead of g
 type DelegateInput struct {
 	Task    string `json:"task" jsonschema:"What the local model should do, stated precisely"`
 	Context string `json:"context,omitempty" jsonschema:"Text, code or data the task needs; the local model sees nothing else"`
+	Think   *bool  `json:"think,omitempty" jsonschema:"Let the local model reason before answering: more thorough but 2-5x slower. Omit to use the server default for this tool"`
 }
 
 // DelegateOutput is the structured result of the delegate_task tool.
@@ -118,6 +130,7 @@ type DelegateOutput struct {
 	PromptTokens     int64  `json:"prompt_tokens"`
 	CompletionTokens int64  `json:"completion_tokens"`
 	DurationMs       int64  `json:"duration_ms"`
+	Thinking         bool   `json:"thinking" jsonschema:"Whether thinking mode was on for this call"`
 }
 
 func (h *handlers) delegate(ctx context.Context, _ *mcp.CallToolRequest, in DelegateInput) (*mcp.CallToolResult, DelegateOutput, error) {
@@ -134,7 +147,7 @@ func (h *handlers) delegate(ctx context.Context, _ *mcp.CallToolRequest, in Dele
 		user += "\n\n<context>\n" + in.Context + "\n</context>"
 	}
 	user += confidenceReminder
-	client := h.clientFor("delegate_task")
+	client, thinking := h.clientFor("delegate_task", in.Think)
 	res, err := client.Complete(ctx, delegateSystem, user)
 	if err != nil {
 		return errorResult("local LLM call failed: " + err.Error()), DelegateOutput{}, nil
@@ -165,7 +178,8 @@ func (h *handlers) delegate(ctx context.Context, _ *mcp.CallToolRequest, in Dele
 		CompletionTokens: res.CompletionTokens,
 		DurationMs:       res.Duration.Milliseconds(),
 	}
-	return textResult(answer + "\n\n" + fmt.Sprintf("[local-agent confidence=%s]", conf)), out, nil
+	out.Thinking = thinking
+	return textResult(answer + "\n\n" + fmt.Sprintf("[local-agent confidence=%s thinking=%t]", conf, thinking)), out, nil
 }
 
 // ---- agent tools ----
@@ -184,6 +198,7 @@ type AgentOutput struct {
 	PromptTokens     int64    `json:"prompt_tokens"`
 	CompletionTokens int64    `json:"completion_tokens"`
 	DurationMs       int64    `json:"duration_ms"`
+	Thinking         bool     `json:"thinking" jsonschema:"Whether thinking mode was on for this call"`
 }
 
 const agentSystemBase = `You are a coding assistant running locally, handling a subtask delegated by another AI agent (Claude).
@@ -196,7 +211,7 @@ When done, reply with the final answer only, no preamble. If you could not compl
 
 // run executes the agent with a fresh workspace so concurrent calls do not
 // share their activity records.
-func (h *handlers) run(ctx context.Context, tool, system, task string, write bool) (*mcp.CallToolResult, AgentOutput, error) {
+func (h *handlers) run(ctx context.Context, tool string, think *bool, system, task string, write bool) (*mcp.CallToolResult, AgentOutput, error) {
 	release, err := h.acquireSlot(ctx)
 	if err != nil {
 		return errorResult(err.Error()), AgentOutput{}, nil
@@ -212,7 +227,8 @@ func (h *handlers) run(ctx context.Context, tool, system, task string, write boo
 	if write {
 		tools = append(tools, agent.WriteTools(ws)...)
 	}
-	a := &agent.Agent{LLM: h.clientFor(tool), MaxSteps: h.cfg.MaxSteps, FollowUp: func(answer string) string {
+	client, thinking := h.clientFor(tool, think)
+	a := &agent.Agent{LLM: client, MaxSteps: h.cfg.MaxSteps, FollowUp: func(answer string) string {
 		if missingConfidence(answer) {
 			return confidenceFollowUp
 		}
@@ -241,9 +257,10 @@ func (h *handlers) run(ctx context.Context, tool, system, task string, write boo
 		PromptTokens:     res.PromptTokens,
 		CompletionTokens: res.CompletionTokens,
 		DurationMs:       res.Duration.Milliseconds(),
+		Thinking:         thinking,
 	}
-	footer := fmt.Sprintf("[local-agent confidence=%s steps=%d stopped_early=%t files_read=%d files_written=%d]",
-		conf, res.Steps, res.StoppedEarly, len(read), len(written))
+	footer := fmt.Sprintf("[local-agent confidence=%s steps=%d stopped_early=%t files_read=%d files_written=%d thinking=%t]",
+		conf, res.Steps, res.StoppedEarly, len(read), len(written), thinking)
 	if note != "" {
 		footer += "\nconfidence note: " + note
 	}
@@ -264,6 +281,7 @@ type SummarizeInput struct {
 	Paths []string `json:"paths,omitempty" jsonschema:"Files or directories to summarize, relative to the project root"`
 	Text  string   `json:"text,omitempty" jsonschema:"Text to summarize directly, instead of or in addition to paths"`
 	Focus string   `json:"focus,omitempty" jsonschema:"What the summary should concentrate on, e.g. 'public API' or 'error handling'"`
+	Think *bool    `json:"think,omitempty" jsonschema:"Let the local model reason before answering: more thorough but 2-5x slower. Omit to use the server default for this tool"`
 }
 
 func (h *handlers) summarize(ctx context.Context, _ *mcp.CallToolRequest, in SummarizeInput) (*mcp.CallToolResult, AgentOutput, error) {
@@ -281,7 +299,7 @@ func (h *handlers) summarize(ctx context.Context, _ *mcp.CallToolRequest, in Sum
 	if in.Text != "" {
 		fmt.Fprintf(&task, "\n<text>\n%s\n</text>\n", in.Text)
 	}
-	return h.run(ctx, "summarize", "Write a concise, structured summary (short paragraphs or bullets). Start with the main exported types and functions a user of this code would call first, then details. Name files and key identifiers exactly as they appear. Before rating your confidence, check that you covered every file you were asked about.", task.String(), false)
+	return h.run(ctx, "summarize", in.Think, "Write a concise, structured summary (short paragraphs or bullets). Start with the main exported types and functions a user of this code would call first, then details. Name files and key identifiers exactly as they appear. Before rating your confidence, check that you covered every file you were asked about.", task.String(), false)
 }
 
 // search_code
@@ -297,6 +315,7 @@ Ask in plain words. Returns locations with one-line explanations and a confidenc
 type SearchInput struct {
 	Query string `json:"query" jsonschema:"What to find, in plain words"`
 	Path  string `json:"path,omitempty" jsonschema:"Limit the search to this directory, relative to the project root"`
+	Think *bool  `json:"think,omitempty" jsonschema:"Let the local model reason before answering: more thorough but 2-5x slower. Omit to use the server default for this tool"`
 }
 
 func (h *handlers) searchCode(ctx context.Context, _ *mcp.CallToolRequest, in SearchInput) (*mcp.CallToolResult, AgentOutput, error) {
@@ -307,7 +326,7 @@ func (h *handlers) searchCode(ctx context.Context, _ *mcp.CallToolRequest, in Se
 	if in.Path != "" {
 		task += "\nSearch only under: " + in.Path
 	}
-	return h.run(ctx, "search_code", `Answer as a list of locations, one per line, in the form "path:line - what is there".
+	return h.run(ctx, "search_code", in.Think, `Answer as a list of locations, one per line, in the form "path:line - what is there".
 Only list locations you confirmed with grep or read_file. End with one sentence summarizing the answer.`, task, false)
 }
 
@@ -326,6 +345,7 @@ type TestsInput struct {
 	Target       string `json:"target" jsonschema:"Source file to test, relative to the project root"`
 	Instructions string `json:"instructions,omitempty" jsonschema:"Extra guidance, e.g. which functions or edge cases to cover"`
 	TestCommand  string `json:"test_command,omitempty" jsonschema:"Command that runs the tests, e.g. 'go test ./pkg/foo'; the agent picks one if empty"`
+	Think        *bool  `json:"think,omitempty" jsonschema:"Let the local model reason before answering: more thorough but 2-5x slower. Omit to use the server default for this tool"`
 }
 
 func (h *handlers) generateTests(ctx context.Context, _ *mcp.CallToolRequest, in TestsInput) (*mcp.CallToolResult, AgentOutput, error) {
@@ -347,7 +367,7 @@ func (h *handlers) generateTests(ctx context.Context, _ *mcp.CallToolRequest, in
 	if in.TestCommand != "" {
 		fmt.Fprintf(&task, "Run the tests with: %s\n", in.TestCommand)
 	}
-	return h.run(ctx, "generate_tests", `Steps: read the target file; look for existing tests nearby and follow their style, package and framework; write the test file with write_file; run the tests with run_command; if they fail, fix the tests (not the source file) and run again.
+	return h.run(ctx, "generate_tests", in.Think, `Steps: read the target file; look for existing tests nearby and follow their style, package and framework; write the test file with write_file; run the tests with run_command; if they fail, fix the tests (not the source file) and run again.
 Do not modify non-test files.
 Final answer: the test file path(s), what the tests cover, and the last test run result.`, task.String(), true)
 }
