@@ -56,6 +56,14 @@ func New(cfg Config) *Client {
 	return &Client{api: api, cfg: cfg}
 }
 
+// WithThinking returns a client that shares this one's connection but sends
+// the given enable_thinking flag.
+func (c *Client) WithThinking(on bool) *Client {
+	cp := *c
+	cp.cfg.EnableThinking = on
+	return &cp
+}
+
 // Model returns the configured model, asking the server for its first model
 // when none was configured.
 func (c *Client) Model(ctx context.Context) (string, error) {

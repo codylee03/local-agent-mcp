@@ -2,7 +2,7 @@
 
 An MCP server that lets Claude Code delegate simple or high-volume subtasks to a local LLM served by [vLLM](https://github.com/vllm-project/vllm).
 
-Status: step 3 of the plan. Besides a plain `delegate_task`, three agent tools (`summarize`, `search_code`, `generate_tests`) run a tool-calling loop on the local model, which reads, searches and (for tests) writes files in the project itself. The server tells Claude Code when to delegate and every result carries a confidence rating for Claude to check.
+Status: all four plan steps done. Besides a plain `delegate_task`, three agent tools (`summarize`, `search_code`, `generate_tests`) run a tool-calling loop on the local model, which reads, searches and (for tests) writes files in the project itself. The server tells Claude Code when to delegate and every result carries a confidence rating for Claude to check.
 
 ## How it works
 
@@ -39,7 +39,7 @@ All settings are environment variables.
 | `VLLM_API_KEY` | `EMPTY` | Value of vLLM's `--api-key`, if set |
 | `VLLM_MAX_TOKENS` | `4096` | Max generated tokens per call |
 | `VLLM_TIMEOUT_SECONDS` | `300` | Per-call timeout |
-| `VLLM_ENABLE_THINKING` | `false` | Sets the chat template's `enable_thinking` (Qwen3 and similar); off is faster for simple tasks |
+| `VLLM_ENABLE_THINKING` | `summarize` | Tools whose calls set the chat template's `enable_thinking` (Qwen3 and similar): `true` for all, `false` for none, or a comma-separated list such as `summarize,search_code`. In our eval, thinking fixed summaries that missed key APIs but made other tools 2 to 5 times slower without improving them. |
 | `AGENT_ROOT` | current directory | Project directory the agent may access |
 | `AGENT_MAX_STEPS` | `15` | Model calls per agent run |
 | `AGENT_ALLOWED_COMMANDS` | `go test,go vet,go build,npm test,npx jest,npx vitest,pytest,python -m pytest,cargo test,make test` | Comma-separated command prefixes `run_command` accepts |
@@ -110,3 +110,20 @@ go run ./cmd/mcp-call search_code '{"query":"where is the agent loop"}'
 ```
 
 Server logs, including each internal tool call, go to stderr.
+
+## Evaluate
+
+`cmd/eval` runs 15 fixed tasks through the server against your vLLM and grades them automatically:
+
+- 6 `search_code` and 3 `summarize` tasks on a copy of `net/http` from your Go installation, graded by expected file names and identifiers in the answer
+- 3 `generate_tests` tasks on a tiny embedded module, graded by: a `_test.go` file was written, no other file changed, and the tests pass
+- 3 `delegate_task` text tasks (JSON to YAML, commit message, extracting names)
+
+```sh
+go build -o bin/local-agent-mcp ./cmd/local-agent-mcp
+go run ./cmd/eval                 # writes eval-report.md
+go run ./cmd/eval -only search    # a subset
+```
+
+The report shows pass rate per tool, steps and time, local token use against what Claude receives, whether `high` confidence actually predicts a pass, and every answer. Use it to decide which tools to trust and to tune prompts or `docs/CLAUDE.md.example`. Every task runs in a fresh temporary copy, so nothing in your checkout changes.
+
