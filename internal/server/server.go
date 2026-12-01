@@ -14,7 +14,7 @@ import (
 )
 
 // Version is reported to MCP clients.
-const Version = "0.2.0"
+const Version = "0.3.0"
 
 // Config controls the agent tools.
 type Config struct {
@@ -25,7 +25,7 @@ type Config struct {
 
 // New builds the MCP server around a vLLM client.
 func New(client *llm.Client, cfg Config) *mcp.Server {
-	s := mcp.NewServer(&mcp.Implementation{Name: "local-agent", Version: Version}, nil)
+	s := mcp.NewServer(&mcp.Implementation{Name: "local-agent", Version: Version}, &mcp.ServerOptions{Instructions: Instructions})
 	h := &handlers{llm: client, cfg: cfg, agent: &agent.Agent{LLM: client, MaxSteps: cfg.MaxSteps}}
 
 	mcp.AddTool(s, &mcp.Tool{Name: "delegate_task", Description: delegateDescription}, h.delegate)
@@ -35,6 +35,28 @@ func New(client *llm.Client, cfg Config) *mcp.Server {
 	return s
 }
 
+// Instructions are sent to the MCP client at initialization. Claude Code adds
+// them to the model's context, so they carry the delegation policy.
+const Instructions = `local-agent runs a smaller LLM on the user's own GPU. Calls cost the user nothing in Claude tokens, but the model is weaker than you and its output must be checked.
+
+Delegate when the work is mostly reading or routine writing and the result is cheap for you to verify:
+- reading many files or long files just to learn what they contain -> summarize
+- finding where something is defined, used or configured when you do not already know where to look -> search_code
+- writing routine unit tests for one file -> generate_tests
+- rewriting, reformatting or drafting text you already have in hand -> delegate_task
+
+Do it yourself when:
+- the task needs design decisions, subtle reasoning, security judgment, or changes across many files
+- you already know the answer or the exact file and line, or a single grep or read would do
+- the user asked you specifically to do it, or the result goes straight to the user without review
+
+After every call, check the result before using it. Each result ends with a line like
+[local-agent confidence=medium steps=5 stopped_early=false files_read=2 files_written=0]
+- confidence=low or stopped_early=true: treat the answer as a lead only; verify it yourself or redo the task.
+- search_code: open the reported locations before editing them.
+- summarize: confirm any claim you will act on.
+- generate_tests: read every file in files_written and run the tests yourself before keeping them.`
+
 type handlers struct {
 	llm   *llm.Client
 	cfg   Config
@@ -43,17 +65,19 @@ type handlers struct {
 
 // ---- delegate_task: single call, no tools ----
 
-const delegateDescription = `Delegate a simple, self-contained task to a local LLM running on vLLM, to save Claude tokens.
+const delegateDescription = `Hand a self-contained text task to the local LLM (single call, no file access). Free in Claude tokens; weaker model, so review the result.
 
-Good fits: summarizing text you pass in, rewriting or reformatting, drafting boilerplate, answering a narrow question about a snippet you include.
-Poor fits: tasks that need repository-wide reasoning, careful judgment, or exact correctness without review.
+Use for: rewriting, reformatting, translating or summarizing text you already have; drafting boilerplate such as docstrings, commit messages or simple config.
+Do not use for: anything needing project files (use summarize or search_code), judgment calls, or answers that must be exactly right without review.
 
-The local model cannot see files or the conversation: put everything it needs in "task" and "context". Review its answer before relying on it.`
+The model sees only "task" and "context", not the conversation or files: include everything it needs.`
 
 const delegateSystem = `You are a focused assistant handling a subtask delegated by another AI agent.
 Do exactly what the task asks, using only the provided context.
 Be concise. Do not add preamble or closing remarks.
-If the context is insufficient to complete the task, say so plainly instead of guessing.`
+If the context is insufficient to complete the task, say so plainly instead of guessing.
+
+` + confidenceInstruction
 
 // DelegateInput is the input of the delegate_task tool.
 type DelegateInput struct {
@@ -64,6 +88,8 @@ type DelegateInput struct {
 // DelegateOutput is the structured result of the delegate_task tool.
 type DelegateOutput struct {
 	Answer           string `json:"answer"`
+	Confidence       string `json:"confidence" jsonschema:"Model's self-assessment: high, medium, low or unknown"`
+	ConfidenceNote   string `json:"confidence_note,omitempty"`
 	Model            string `json:"model"`
 	PromptTokens     int64  `json:"prompt_tokens"`
 	CompletionTokens int64  `json:"completion_tokens"`
@@ -82,14 +108,17 @@ func (h *handlers) delegate(ctx context.Context, _ *mcp.CallToolRequest, in Dele
 	if err != nil {
 		return errorResult("local LLM call failed: " + err.Error()), DelegateOutput{}, nil
 	}
+	answer, conf, note := parseConfidence(res.Content)
 	out := DelegateOutput{
-		Answer:           res.Content,
+		Answer:           answer,
+		Confidence:       conf,
+		ConfidenceNote:   note,
 		Model:            res.Model,
 		PromptTokens:     res.PromptTokens,
 		CompletionTokens: res.CompletionTokens,
 		DurationMs:       res.Duration.Milliseconds(),
 	}
-	return textResult(res.Content), out, nil
+	return textResult(answer + "\n\n" + fmt.Sprintf("[local-agent confidence=%s]", conf)), out, nil
 }
 
 // ---- agent tools ----
@@ -97,6 +126,8 @@ func (h *handlers) delegate(ctx context.Context, _ *mcp.CallToolRequest, in Dele
 // AgentOutput is the structured result of every agent-backed tool.
 type AgentOutput struct {
 	Answer           string   `json:"answer"`
+	Confidence       string   `json:"confidence" jsonschema:"Model's self-assessment (high, medium, low or unknown), capped at low when stopped_early"`
+	ConfidenceNote   string   `json:"confidence_note,omitempty"`
 	Model            string   `json:"model"`
 	Steps            int      `json:"steps" jsonschema:"Model calls made"`
 	StoppedEarly     bool     `json:"stopped_early" jsonschema:"True if the step limit cut the run short; treat the answer as partial"`
@@ -112,7 +143,9 @@ const agentSystemBase = `You are a coding assistant running locally, handling a 
 You work inside one project directory and can only see it through your tools. Paths are relative to the project root.
 Use tools to gather facts; never invent file contents, names or line numbers.
 Keep tool calls purposeful: list or grep first to find what matters, then read only the relevant parts.
-When done, reply with the final answer only, no preamble. If you could not complete the task, say what is missing.`
+When done, reply with the final answer only, no preamble. If you could not complete the task, say what is missing.
+
+` + confidenceInstruction
 
 // run executes the agent with a fresh workspace so concurrent calls do not
 // share their activity records.
@@ -130,8 +163,15 @@ func (h *handlers) run(ctx context.Context, system, task string, write bool) (*m
 		return errorResult("local agent failed: " + err.Error()), AgentOutput{}, nil
 	}
 	read, written, cmds := ws.Activity()
+	answer, conf, note := parseConfidence(res.Answer)
+	if res.StoppedEarly {
+		conf = "low"
+		note = strings.TrimSpace("step limit reached before the agent finished. " + note)
+	}
 	out := AgentOutput{
-		Answer:           res.Answer,
+		Answer:           answer,
+		Confidence:       conf,
+		ConfidenceNote:   note,
 		Model:            res.Model,
 		Steps:            res.Steps,
 		StoppedEarly:     res.StoppedEarly,
@@ -142,15 +182,22 @@ func (h *handlers) run(ctx context.Context, system, task string, write bool) (*m
 		CompletionTokens: res.CompletionTokens,
 		DurationMs:       res.Duration.Milliseconds(),
 	}
-	return textResult(res.Answer), out, nil
+	footer := fmt.Sprintf("[local-agent confidence=%s steps=%d stopped_early=%t files_read=%d files_written=%d]",
+		conf, res.Steps, res.StoppedEarly, len(read), len(written))
+	if note != "" {
+		footer += "\nconfidence note: " + note
+	}
+	return textResult(answer + "\n\n" + footer), out, nil
 }
 
 // summarize
 
-const summarizeDescription = `Have a local LLM agent read files in this project and summarize them, to save Claude tokens on bulk reading.
+const summarizeDescription = `Have the local LLM agent read files and summarize them, so you do not spend Claude tokens reading them yourself.
 
-The agent can list, grep and read files itself, so pass paths rather than file contents. Good fits: "what does this package do", summarizing long files, logs or docs.
-Returns the summary plus the files it actually read. Spot-check important claims before relying on them.`
+Use for: getting oriented in an unfamiliar package or directory, digesting long files, logs or docs, "what does X do" questions.
+Do not use for: a file you are about to edit line by line (read it yourself), or when you need exact details rather than an overview.
+
+Pass paths, not contents; the agent lists and reads files itself. Returns the summary, the files it read and a confidence level.`
 
 // SummarizeInput is the input of the summarize tool.
 type SummarizeInput struct {
@@ -179,9 +226,12 @@ func (h *handlers) summarize(ctx context.Context, _ *mcp.CallToolRequest, in Sum
 
 // search_code
 
-const searchDescription = `Have a local LLM agent search this project's code and report where something is defined, used or handled, to save Claude tokens on exploratory searching.
+const searchDescription = `Have the local LLM agent search the code and report file:line locations, so you do not spend Claude tokens on exploratory grep-and-read loops.
 
-Ask in plain words, e.g. "where are HTTP retries configured" or "all callers of ParseConfig". Returns file:line locations with one-line explanations, plus the files it read. Verify locations before editing them.`
+Use for: "where is X configured", "what calls Y", "which files handle Z", when you do not already know where to look and it may take several searches.
+Do not use for: a single known symbol that one grep finds, or when you already know the file.
+
+Ask in plain words. Returns locations with one-line explanations and a confidence level. Open a location before editing it.`
 
 // SearchInput is the input of the search_code tool.
 type SearchInput struct {
@@ -203,9 +253,12 @@ Only list locations you confirmed with grep or read_file. End with one sentence 
 
 // generate_tests
 
-const testsDescription = `Have a local LLM agent write unit tests for a file in this project, run them, and fix them until they pass, to save Claude tokens on routine test writing.
+const testsDescription = `Have the local LLM agent write unit tests for one source file, run them and fix them until they pass, so you do not spend Claude tokens on routine test writing.
 
-The agent follows the project's existing test conventions, writes test files, and can run only allow-listed test commands. Review the written files (listed in files_written) before keeping them.`
+Use for: straightforward unit tests of pure or lightly coupled functions, following the project's existing test style.
+Do not use for: tests that need complex fixtures, mocking strategy decisions, integration setups, or changes to non-test code.
+
+The agent only writes files and runs allow-listed test commands. Before keeping its work, read every file in files_written and run the tests yourself.`
 
 // TestsInput is the input of the generate_tests tool.
 type TestsInput struct {

@@ -1,0 +1,28 @@
+<!--
+Copy this section into your project's CLAUDE.md (or ~/.claude/CLAUDE.md for
+every project) after adding the local-agent MCP server. It reinforces the
+delegation policy the server already sends to Claude Code.
+-->
+
+## Delegating to the local model (local-agent MCP)
+
+A local LLM is available through the `local-agent` MCP tools. Its calls cost no
+Claude tokens, but it is weaker than you, so delegate only work whose result is
+cheap to check.
+
+Delegate:
+- Getting oriented in unfamiliar code, or digesting long files, logs or docs: `summarize`
+- Finding where something is defined, used or configured when it may take several searches: `search_code`
+- Routine unit tests for one file: `generate_tests`
+- Rewriting, reformatting or drafting text you already have: `delegate_task`
+
+Do it yourself:
+- Design decisions, debugging subtle behavior, security-sensitive code, multi-file changes
+- Anything a single grep or file read answers
+- Anything the user asked you to do personally
+
+Always check the result:
+- `confidence=low` or `stopped_early=true`: treat it as a lead only.
+- Open `search_code` locations before editing them.
+- Read every file in `files_written` and run the tests yourself before keeping `generate_tests` output.
+- If the local agent fails or is unreachable, do the task yourself and mention it briefly.

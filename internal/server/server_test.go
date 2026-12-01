@@ -77,8 +77,8 @@ func TestDelegateTask(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("tool error: %v", res.Content[0].(*mcp.TextContent).Text)
 	}
-	if got := res.Content[0].(*mcp.TextContent).Text; got != "SUMMARY" {
-		t.Errorf("text = %q, want SUMMARY", got)
+	if got := res.Content[0].(*mcp.TextContent).Text; got != "SUMMARY\n\n[local-agent confidence=unknown]" {
+		t.Errorf("text = %q", got)
 	}
 	if !strings.Contains(prompt, "Summarize this") || !strings.Contains(prompt, "<context>\nsome long text\n</context>") {
 		t.Errorf("prompt not built as expected: %q", prompt)

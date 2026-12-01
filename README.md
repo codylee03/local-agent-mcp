@@ -2,7 +2,7 @@
 
 An MCP server that lets Claude Code delegate simple or high-volume subtasks to a local LLM served by [vLLM](https://github.com/vllm-project/vllm).
 
-Status: step 2 of the plan. Besides a plain `delegate_task`, three agent tools (`summarize`, `search_code`, `generate_tests`) run a tool-calling loop on the local model, which reads, searches and (for tests) writes files in the project itself. Delegation guidance for Claude Code comes next.
+Status: step 3 of the plan. Besides a plain `delegate_task`, three agent tools (`summarize`, `search_code`, `generate_tests`) run a tool-calling loop on the local model, which reads, searches and (for tests) writes files in the project itself. The server tells Claude Code when to delegate and every result carries a confidence rating for Claude to check.
 
 ## How it works
 
@@ -77,6 +77,16 @@ Single model call with no tools. Returns the answer as text, plus structured out
 | `generate_tests` | `target`, optional `instructions`, `test_command` | all, including write_file and run_command |
 
 All return the answer as text plus structured output: `answer`, `model`, `steps`, `stopped_early`, `files_read`, `files_written`, `commands_run`, token counts and `duration_ms`.
+
+### Delegation policy and confidence
+
+The server sends Claude Code [instructions](internal/server/server.go) at startup describing what to delegate, what to keep, and how to check results; each tool description repeats its own use and do-not-use cases. For a stronger nudge, copy [docs/CLAUDE.md.example](docs/CLAUDE.md.example) into your project's `CLAUDE.md`.
+
+The local model ends every answer with a `CONFIDENCE: high|medium|low - reason` line. The server strips it out into the `confidence` and `confidence_note` fields (forcing `low` when the run hit the step limit) and appends a footer Claude always sees:
+
+```
+[local-agent confidence=medium steps=5 stopped_early=false files_read=2 files_written=0]
+```
 
 ### Sandbox
 
