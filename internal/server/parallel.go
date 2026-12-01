@@ -82,7 +82,7 @@ func (k *keyedLocks) lock(ctx context.Context, key string) (unlock func(), err e
 
 const parallelDescription = `Run several local-agent tasks at the same time on the local GPU and get all results in one reply. Use it instead of calling the local-agent tools one after another when you have independent subtasks, e.g. summarize five packages, search for three unrelated things, or write tests for several files.
 
-Each task names one of: summarize, search_code, generate_tests, delegate_task, with the same arguments that tool takes. Tasks must not depend on each other's results. At most 16 tasks; the server runs a few at once and queues the rest.
+Each task names one of: summarize, search_code, generate_tests, delegate_task, with the same arguments that tool takes, including the optional "think" flag, so you can turn thinking on only for the tasks that need it. Tasks must not depend on each other's results. At most 16 tasks; the server runs a few at once and queues the rest.
 
 generate_tests tasks must have different targets; targets in the same directory run one after another so their test runs do not collide, and no two agents can write the same file.
 
