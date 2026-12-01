@@ -226,7 +226,7 @@ func (h *handlers) summarize(ctx context.Context, _ *mcp.CallToolRequest, in Sum
 	if in.Text != "" {
 		fmt.Fprintf(&task, "\n<text>\n%s\n</text>\n", in.Text)
 	}
-	return h.run(ctx, "Write a concise, structured summary (short paragraphs or bullets). Name files and key identifiers exactly as they appear.", task.String(), false)
+	return h.run(ctx, "Write a concise, structured summary (short paragraphs or bullets). Start with the main exported types and functions a user of this code would call first, then details. Name files and key identifiers exactly as they appear. Before rating your confidence, check that you covered every file you were asked about.", task.String(), false)
 }
 
 // search_code
