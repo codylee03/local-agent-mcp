@@ -31,7 +31,14 @@ type Client struct {
 	api openai.Client
 	cfg Config
 
-	modelMu sync.Mutex // guards cfg.Model, which concurrent calls may detect at once
+	detected *detectedModel // shared by copies from WithThinking
+}
+
+// detectedModel caches the model name read from /models. Concurrent first
+// calls may detect it at once, so it is guarded.
+type detectedModel struct {
+	mu   sync.Mutex
+	name string
 }
 
 // Result is the outcome of one completion.
@@ -56,16 +63,27 @@ func New(cfg Config) *Client {
 		option.WithAPIKey(cfg.APIKey),
 		option.WithMaxRetries(1),
 	)
-	return &Client{api: api, cfg: cfg}
+	return &Client{api: api, cfg: cfg, detected: &detectedModel{}}
+}
+
+// WithThinking returns a client that shares this one's connection but sends
+// the given enable_thinking flag.
+func (c *Client) WithThinking(on bool) *Client {
+	cp := *c
+	cp.cfg.EnableThinking = on
+	return &cp
 }
 
 // Model returns the configured model, asking the server for its first model
 // when none was configured.
 func (c *Client) Model(ctx context.Context) (string, error) {
-	c.modelMu.Lock()
-	defer c.modelMu.Unlock()
 	if c.cfg.Model != "" {
 		return c.cfg.Model, nil
+	}
+	c.detected.mu.Lock()
+	defer c.detected.mu.Unlock()
+	if c.detected.name != "" {
+		return c.detected.name, nil
 	}
 	page, err := c.api.Models.List(ctx)
 	if err != nil {
@@ -74,8 +92,8 @@ func (c *Client) Model(ctx context.Context) (string, error) {
 	if len(page.Data) == 0 {
 		return "", errors.New("vLLM server reports no models; set VLLM_MODEL")
 	}
-	c.cfg.Model = page.Data[0].ID
-	return c.cfg.Model, nil
+	c.detected.name = page.Data[0].ID
+	return c.detected.name, nil
 }
 
 // Chat sends one chat completion request. tools may be nil.

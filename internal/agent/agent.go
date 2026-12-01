@@ -37,6 +37,10 @@ type Result struct {
 type Agent struct {
 	LLM      *llm.Client
 	MaxSteps int
+	// FollowUp, if set, is called with the final answer. A non-empty return
+	// is sent as one more user message (no tools) and the reply is appended
+	// to the answer. Used to recover a missing confidence line.
+	FollowUp func(answer string) string
 }
 
 const finalNudge = "You have reached the step limit. Stop calling tools and give your best final answer now, noting anything you could not finish."
@@ -85,6 +89,11 @@ func (a *Agent) Run(ctx context.Context, system, task string, tools []Tool) (*Re
 		msg := resp.Choices[0].Message
 		if len(msg.ToolCalls) == 0 || toolsForCall == nil {
 			res.Answer = llm.CleanAnswer(msg.Content)
+			if a.FollowUp != nil {
+				if prompt := a.FollowUp(res.Answer); prompt != "" {
+					a.followUp(ctx, res, append(messages, msg.ToParam()), prompt)
+				}
+			}
 			res.Duration = time.Since(start)
 			return res, nil
 		}
@@ -94,6 +103,22 @@ func (a *Agent) Run(ctx context.Context, system, task string, tools []Tool) (*Re
 			out := runTool(ctx, byName, call.Function.Name, call.Function.Arguments)
 			messages = append(messages, openai.ToolMessage(out, call.ID))
 		}
+	}
+}
+
+// followUp makes one extra tool-less call and appends its reply. Failures
+// are logged and ignored: the main answer is already in hand.
+func (a *Agent) followUp(ctx context.Context, res *Result, messages []openai.ChatCompletionMessageParamUnion, prompt string) {
+	resp, err := a.LLM.Chat(ctx, append(messages, openai.UserMessage(prompt)), nil)
+	if err != nil {
+		log.Printf("follow-up failed: %v", err)
+		return
+	}
+	res.Steps++
+	res.PromptTokens += resp.Usage.PromptTokens
+	res.CompletionTokens += resp.Usage.CompletionTokens
+	if extra := llm.CleanAnswer(resp.Choices[0].Message.Content); extra != "" {
+		res.Answer += "\n" + extra
 	}
 }
 

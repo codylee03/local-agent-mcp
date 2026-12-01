@@ -7,6 +7,9 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"github.com/openai/openai-go"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -24,12 +27,18 @@ type Config struct {
 	AllowedCommands []string // command prefixes run_command accepts
 	MaxSteps        int      // model calls per agent run
 	MaxParallel     int      // tool calls running the local model at once; default 4
+	// ThinkingTools lists the tools whose model calls enable the chat
+	// template's thinking mode. Others run with it off.
+	ThinkingTools map[string]bool
 }
+
+// ToolNames lists every tool this server exposes.
+var ToolNames = []string{"delegate_task", "summarize", "search_code", "generate_tests"}
 
 // New builds the MCP server around a vLLM client.
 func New(client *llm.Client, cfg Config) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "local-agent", Version: Version}, &mcp.ServerOptions{Instructions: Instructions})
-	h := &handlers{llm: client, cfg: cfg, agent: &agent.Agent{LLM: client, MaxSteps: cfg.MaxSteps}}
+	h := &handlers{llm: client, cfg: cfg}
 
 	// Read-only tools are marked so clients may run several of them at once.
 	mcp.AddTool(s, &mcp.Tool{Name: "delegate_task", Description: delegateDescription, Annotations: readOnly}, h.delegate)
@@ -64,14 +73,18 @@ After every call, check the result before using it. Each result ends with a line
 - generate_tests: read every file in files_written and run the tests yourself before keeping them.`
 
 type handlers struct {
-	llm   *llm.Client
-	cfg   Config
-	agent *agent.Agent
+	llm *llm.Client
+	cfg Config
 
 	// Set by addParallel; see parallel.go.
 	slots    chan struct{}         // one per tool call allowed to use the model at once
 	claims   *workspace.FileClaims // files written by running agents
 	dirLocks *keyedLocks           // generate_tests runs per target directory
+}
+
+// clientFor returns the vLLM client configured for one tool.
+func (h *handlers) clientFor(tool string) *llm.Client {
+	return h.llm.WithThinking(h.cfg.ThinkingTools[tool])
 }
 
 // ---- delegate_task: single call, no tools ----
@@ -120,9 +133,27 @@ func (h *handlers) delegate(ctx context.Context, _ *mcp.CallToolRequest, in Dele
 	if in.Context != "" {
 		user += "\n\n<context>\n" + in.Context + "\n</context>"
 	}
-	res, err := h.llm.Complete(ctx, delegateSystem, user)
+	user += confidenceReminder
+	client := h.clientFor("delegate_task")
+	res, err := client.Complete(ctx, delegateSystem, user)
 	if err != nil {
 		return errorResult("local LLM call failed: " + err.Error()), DelegateOutput{}, nil
+	}
+	if missingConfidence(res.Content) {
+		// Same recovery as the agent tools: ask once for just the rating.
+		start := time.Now()
+		resp, err := client.Chat(ctx, []openai.ChatCompletionMessageParamUnion{
+			openai.SystemMessage(delegateSystem),
+			openai.UserMessage(user),
+			openai.AssistantMessage(res.Content),
+			openai.UserMessage(confidenceFollowUp),
+		}, nil)
+		if err == nil {
+			res.Content += "\n" + llm.CleanAnswer(resp.Choices[0].Message.Content)
+			res.PromptTokens += resp.Usage.PromptTokens
+			res.CompletionTokens += resp.Usage.CompletionTokens
+			res.Duration += time.Since(start)
+		}
 	}
 	answer, conf, note := parseConfidence(res.Content)
 	out := DelegateOutput{
@@ -165,7 +196,7 @@ When done, reply with the final answer only, no preamble. If you could not compl
 
 // run executes the agent with a fresh workspace so concurrent calls do not
 // share their activity records.
-func (h *handlers) run(ctx context.Context, system, task string, write bool) (*mcp.CallToolResult, AgentOutput, error) {
+func (h *handlers) run(ctx context.Context, tool, system, task string, write bool) (*mcp.CallToolResult, AgentOutput, error) {
 	release, err := h.acquireSlot(ctx)
 	if err != nil {
 		return errorResult(err.Error()), AgentOutput{}, nil
@@ -181,7 +212,13 @@ func (h *handlers) run(ctx context.Context, system, task string, write bool) (*m
 	if write {
 		tools = append(tools, agent.WriteTools(ws)...)
 	}
-	res, err := h.agent.Run(ctx, agentSystemBase+"\n\n"+system, task, tools)
+	a := &agent.Agent{LLM: h.clientFor(tool), MaxSteps: h.cfg.MaxSteps, FollowUp: func(answer string) string {
+		if missingConfidence(answer) {
+			return confidenceFollowUp
+		}
+		return ""
+	}}
+	res, err := a.Run(ctx, agentSystemBase+"\n\n"+system, task+confidenceReminder, tools)
 	if err != nil {
 		return errorResult("local agent failed: " + err.Error()), AgentOutput{}, nil
 	}
@@ -244,7 +281,7 @@ func (h *handlers) summarize(ctx context.Context, _ *mcp.CallToolRequest, in Sum
 	if in.Text != "" {
 		fmt.Fprintf(&task, "\n<text>\n%s\n</text>\n", in.Text)
 	}
-	return h.run(ctx, "Write a concise, structured summary (short paragraphs or bullets). Name files and key identifiers exactly as they appear.", task.String(), false)
+	return h.run(ctx, "summarize", "Write a concise, structured summary (short paragraphs or bullets). Start with the main exported types and functions a user of this code would call first, then details. Name files and key identifiers exactly as they appear. Before rating your confidence, check that you covered every file you were asked about.", task.String(), false)
 }
 
 // search_code
@@ -270,7 +307,7 @@ func (h *handlers) searchCode(ctx context.Context, _ *mcp.CallToolRequest, in Se
 	if in.Path != "" {
 		task += "\nSearch only under: " + in.Path
 	}
-	return h.run(ctx, `Answer as a list of locations, one per line, in the form "path:line - what is there".
+	return h.run(ctx, "search_code", `Answer as a list of locations, one per line, in the form "path:line - what is there".
 Only list locations you confirmed with grep or read_file. End with one sentence summarizing the answer.`, task, false)
 }
 
@@ -310,7 +347,7 @@ func (h *handlers) generateTests(ctx context.Context, _ *mcp.CallToolRequest, in
 	if in.TestCommand != "" {
 		fmt.Fprintf(&task, "Run the tests with: %s\n", in.TestCommand)
 	}
-	return h.run(ctx, `Steps: read the target file; look for existing tests nearby and follow their style, package and framework; write the test file with write_file; run the tests with run_command; if they fail, fix the tests (not the source file) and run again.
+	return h.run(ctx, "generate_tests", `Steps: read the target file; look for existing tests nearby and follow their style, package and framework; write the test file with write_file; run the tests with run_command; if they fail, fix the tests (not the source file) and run again.
 Do not modify non-test files.
 Final answer: the test file path(s), what the tests cover, and the last test run result.`, task.String(), true)
 }

@@ -58,7 +58,7 @@ func answer(text string) string {
 	return `{"role":"assistant","content":` + string(b) + `}`
 }
 
-func agentSession(t *testing.T, replies []string, maxSteps int) (*mcp.ClientSession, *scriptedVLLM, string) {
+func agentSession(t *testing.T, replies []string, maxSteps int, thinking ...string) (*mcp.ClientSession, *scriptedVLLM, string) {
 	t.Helper()
 	root := t.TempDir()
 	os.MkdirAll(filepath.Join(root, "pkg"), 0o755)
@@ -68,7 +68,11 @@ func agentSession(t *testing.T, replies []string, maxSteps int) (*mcp.ClientSess
 	ts := httptest.NewServer(sv.handler(t))
 	t.Cleanup(ts.Close)
 
-	srv := New(llm.New(llm.Config{BaseURL: ts.URL + "/v1"}), Config{Root: root, AllowedCommands: []string{"echo"}, MaxSteps: maxSteps})
+	think := map[string]bool{}
+	for _, tool := range thinking {
+		think[tool] = true
+	}
+	srv := New(llm.New(llm.Config{BaseURL: ts.URL + "/v1"}), Config{Root: root, AllowedCommands: []string{"echo"}, MaxSteps: maxSteps, ThinkingTools: think})
 	st, ct := mcp.NewInMemoryTransports()
 	ctx := context.Background()
 	if _, err := srv.Connect(ctx, st, nil); err != nil {
@@ -166,7 +170,7 @@ func TestToolErrorsGoBackToModel(t *testing.T) {
 		toolCall("1", "no_such_tool", `{}`),
 		toolCall("2", "read_file", `{"path":"../../etc/passwd"}`),
 		toolCall("3", "run_command", `{"command":"rm -rf /"}`),
-		answer("done"),
+		answer("done\nCONFIDENCE: low - nothing worked"),
 	}, 10)
 
 	out := callAgent(t, cs, "generate_tests", map[string]any{"target": "pkg/config.go"})
@@ -190,7 +194,7 @@ func TestGenerateTestsWritesAndRuns(t *testing.T) {
 	cs, _, root := agentSession(t, []string{
 		toolCall("1", "write_file", `{"path":"pkg/config_test.go","content":"package pkg\n"}`),
 		toolCall("2", "run_command", `{"command":"echo ok"}`),
-		answer("wrote pkg/config_test.go; tests pass"),
+		answer("wrote pkg/config_test.go; tests pass\nCONFIDENCE: high - ran them"),
 	}, 10)
 
 	out := callAgent(t, cs, "generate_tests", map[string]any{"target": "pkg/config.go", "test_command": "echo ok"})
@@ -202,5 +206,60 @@ func TestGenerateTestsWritesAndRuns(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "pkg", "config_test.go")); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestMissingConfidenceIsRequested(t *testing.T) {
+	cs, sv, _ := agentSession(t, []string{
+		answer("pkg/config.go:3 - ParseConfig"),
+		answer("CONFIDENCE: medium - only grepped"),
+	}, 10)
+
+	out := callAgent(t, cs, "search_code", map[string]any{"query": "ParseConfig"})
+	if out.Answer != "pkg/config.go:3 - ParseConfig" || out.Confidence != "medium" || out.Steps != 2 {
+		t.Errorf("out = %+v", out)
+	}
+	if _, ok := sv.requests[1]["tools"]; ok {
+		t.Error("follow-up request should offer no tools")
+	}
+	task := sv.requests[0]["messages"].([]any)[1].(map[string]any)["content"].(string)
+	if !strings.Contains(task, "Remember: your final reply must end with the line") {
+		t.Errorf("task lacks confidence reminder: %q", task)
+	}
+}
+
+func TestDelegateMissingConfidenceIsRequested(t *testing.T) {
+	cs, sv, _ := agentSession(t, []string{
+		answer("fix(client): add timeout"),
+		answer("CONFIDENCE: high - simple diff"),
+	}, 10)
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "delegate_task", Arguments: map[string]any{"task": "commit message", "context": "diff"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(res.StructuredContent)
+	var out DelegateOutput
+	json.Unmarshal(b, &out)
+	if out.Answer != "fix(client): add timeout" || out.Confidence != "high" || len(sv.requests) != 2 {
+		t.Errorf("out = %+v, requests = %d", out, len(sv.requests))
+	}
+}
+
+func TestThinkingPerTool(t *testing.T) {
+	cs, sv, _ := agentSession(t, []string{
+		answer("summary\nCONFIDENCE: high - read it"),
+		answer("pkg/config.go:3\nCONFIDENCE: high - grepped"),
+	}, 10, "summarize")
+
+	callAgent(t, cs, "summarize", map[string]any{"paths": []string{"pkg"}})
+	callAgent(t, cs, "search_code", map[string]any{"query": "ParseConfig"})
+
+	for i, want := range []bool{true, false} {
+		kw := sv.requests[i]["chat_template_kwargs"].(map[string]any)
+		if kw["enable_thinking"] != want {
+			t.Errorf("request %d enable_thinking = %v, want %v", i, kw["enable_thinking"], want)
+		}
 	}
 }
