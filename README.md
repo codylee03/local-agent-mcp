@@ -42,6 +42,7 @@ All settings are environment variables.
 | `VLLM_ENABLE_THINKING` | `false` | Sets the chat template's `enable_thinking` (Qwen3 and similar); off is faster for simple tasks |
 | `AGENT_ROOT` | current directory | Project directory the agent may access |
 | `AGENT_MAX_STEPS` | `15` | Model calls per agent run |
+| `AGENT_MAX_PARALLEL` | `4` | Tool calls using the model at once; more wait in a queue |
 | `AGENT_ALLOWED_COMMANDS` | `go test,go vet,go build,npm test,npx jest,npx vitest,pytest,python -m pytest,cargo test,make test` | Comma-separated command prefixes `run_command` accepts |
 
 Claude Code starts stdio MCP servers in the project directory, so `AGENT_ROOT` normally needs no setting.
@@ -78,6 +79,27 @@ Single model call with no tools. Returns the answer as text, plus structured out
 
 All return the answer as text plus structured output: `answer`, `model`, `steps`, `stopped_early`, `files_read`, `files_written`, `commands_run`, token counts and `duration_ms`.
 
+### `run_parallel` and running agents at the same time
+
+Several agents can run at once. Every tool call is handled in its own goroutine, so parallel calls from Claude Code overlap, and `run_parallel` fans a list of independent tasks out to concurrent agents in one call:
+
+```json
+{"tasks": [
+  {"tool": "summarize",      "arguments": {"paths": ["internal/agent"]}},
+  {"tool": "search_code",    "arguments": {"query": "where the vLLM timeout is set"}},
+  {"tool": "generate_tests", "arguments": {"target": "internal/server/confidence.go"}}
+]}
+```
+
+It returns each task's result in order (with its own confidence footer) and a `[local-agent parallel tasks=3 failed=0 duration_ms=...]` line. A task that fails does not stop the others. Up to 16 tasks per call.
+
+Safety when agents overlap:
+
+- At most `AGENT_MAX_PARALLEL` calls use the model at once, across `run_parallel` and separate calls; the rest queue. vLLM batches concurrent requests, so a few at once is usually much faster in total than one after another.
+- No two running agents can write the same file: the second gets an error and must pick another name.
+- `generate_tests` runs for targets in the same directory wait for each other, because tests there often build together (a Go package) and one agent's half-written file could break another's test run. `run_parallel` rejects the same target twice.
+- `delegate_task`, `summarize` and `search_code` are marked read-only (`readOnlyHint`), which lets clients run several of them at once.
+
 ### Delegation policy and confidence
 
 The server sends Claude Code [instructions](internal/server/server.go) at startup describing what to delegate, what to keep, and how to check results; each tool description repeats its own use and do-not-use cases. For a stronger nudge, copy [docs/CLAUDE.md.example](docs/CLAUDE.md.example) into your project's `CLAUDE.md`.
@@ -108,5 +130,7 @@ To try a tool against your real vLLM without Claude Code:
 go build -o bin/local-agent-mcp ./cmd/local-agent-mcp
 go run ./cmd/mcp-call search_code '{"query":"where is the agent loop"}'
 ```
+
+`mcp-call` calls `run_parallel` the same way, with a `tasks` list.
 
 Server logs, including each internal tool call, go to stderr.

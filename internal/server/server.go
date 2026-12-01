@@ -4,6 +4,8 @@ package server
 import (
 	"context"
 	"fmt"
+	"path"
+	"path/filepath"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -14,13 +16,14 @@ import (
 )
 
 // Version is reported to MCP clients.
-const Version = "0.3.0"
+const Version = "0.4.0"
 
 // Config controls the agent tools.
 type Config struct {
 	Root            string   // project directory the agent may access
 	AllowedCommands []string // command prefixes run_command accepts
 	MaxSteps        int      // model calls per agent run
+	MaxParallel     int      // tool calls running the local model at once; default 4
 }
 
 // New builds the MCP server around a vLLM client.
@@ -28,10 +31,12 @@ func New(client *llm.Client, cfg Config) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "local-agent", Version: Version}, &mcp.ServerOptions{Instructions: Instructions})
 	h := &handlers{llm: client, cfg: cfg, agent: &agent.Agent{LLM: client, MaxSteps: cfg.MaxSteps}}
 
-	mcp.AddTool(s, &mcp.Tool{Name: "delegate_task", Description: delegateDescription}, h.delegate)
-	mcp.AddTool(s, &mcp.Tool{Name: "summarize", Description: summarizeDescription}, h.summarize)
-	mcp.AddTool(s, &mcp.Tool{Name: "search_code", Description: searchDescription}, h.searchCode)
+	// Read-only tools are marked so clients may run several of them at once.
+	mcp.AddTool(s, &mcp.Tool{Name: "delegate_task", Description: delegateDescription, Annotations: readOnly}, h.delegate)
+	mcp.AddTool(s, &mcp.Tool{Name: "summarize", Description: summarizeDescription, Annotations: readOnly}, h.summarize)
+	mcp.AddTool(s, &mcp.Tool{Name: "search_code", Description: searchDescription, Annotations: readOnly}, h.searchCode)
 	mcp.AddTool(s, &mcp.Tool{Name: "generate_tests", Description: testsDescription}, h.generateTests)
+	addParallel(s, h)
 	return s
 }
 
@@ -44,6 +49,7 @@ Delegate when the work is mostly reading or routine writing and the result is ch
 - finding where something is defined, used or configured when you do not already know where to look -> search_code
 - writing routine unit tests for one file -> generate_tests
 - rewriting, reformatting or drafting text you already have in hand -> delegate_task
+- several independent delegations at once (e.g. summarize five packages, tests for three files) -> run_parallel, which runs them concurrently on the local GPU in one call
 
 Do it yourself when:
 - the task needs design decisions, subtle reasoning, security judgment, or changes across many files
@@ -61,6 +67,11 @@ type handlers struct {
 	llm   *llm.Client
 	cfg   Config
 	agent *agent.Agent
+
+	// Set by addParallel; see parallel.go.
+	slots    chan struct{}         // one per tool call allowed to use the model at once
+	claims   *workspace.FileClaims // files written by running agents
+	dirLocks *keyedLocks           // generate_tests runs per target directory
 }
 
 // ---- delegate_task: single call, no tools ----
@@ -100,6 +111,11 @@ func (h *handlers) delegate(ctx context.Context, _ *mcp.CallToolRequest, in Dele
 	if strings.TrimSpace(in.Task) == "" {
 		return errorResult("task must not be empty"), DelegateOutput{}, nil
 	}
+	release, err := h.acquireSlot(ctx)
+	if err != nil {
+		return errorResult(err.Error()), DelegateOutput{}, nil
+	}
+	defer release()
 	user := in.Task
 	if in.Context != "" {
 		user += "\n\n<context>\n" + in.Context + "\n</context>"
@@ -150,10 +166,17 @@ When done, reply with the final answer only, no preamble. If you could not compl
 // run executes the agent with a fresh workspace so concurrent calls do not
 // share their activity records.
 func (h *handlers) run(ctx context.Context, system, task string, write bool) (*mcp.CallToolResult, AgentOutput, error) {
+	release, err := h.acquireSlot(ctx)
+	if err != nil {
+		return errorResult(err.Error()), AgentOutput{}, nil
+	}
+	defer release()
 	ws, err := workspace.New(h.cfg.Root, h.cfg.AllowedCommands)
 	if err != nil {
 		return errorResult("workspace: " + err.Error()), AgentOutput{}, nil
 	}
+	ws.Claims = h.claims
+	defer ws.Close()
 	tools := agent.ReadTools(ws)
 	if write {
 		tools = append(tools, agent.WriteTools(ws)...)
@@ -257,6 +280,7 @@ const testsDescription = `Have the local LLM agent write unit tests for one sour
 
 Use for: straightforward unit tests of pure or lightly coupled functions, following the project's existing test style.
 Do not use for: tests that need complex fixtures, mocking strategy decisions, integration setups, or changes to non-test code.
+Runs for targets in the same directory wait for each other; for several files, use run_parallel.
 
 The agent only writes files and runs allow-listed test commands. Before keeping its work, read every file in files_written and run the tests yourself.`
 
@@ -271,6 +295,13 @@ func (h *handlers) generateTests(ctx context.Context, _ *mcp.CallToolRequest, in
 	if strings.TrimSpace(in.Target) == "" {
 		return errorResult("target must not be empty"), AgentOutput{}, nil
 	}
+	// Tests in one directory often build together (a Go package, for one), so
+	// a half-written file from one agent could break another's test run.
+	unlock, err := h.dirLocks.lock(ctx, path.Dir(path.Clean(filepath.ToSlash(in.Target))))
+	if err != nil {
+		return errorResult(err.Error()), AgentOutput{}, nil
+	}
+	defer unlock()
 	var task strings.Builder
 	fmt.Fprintf(&task, "Write unit tests for %s.\n", in.Target)
 	if in.Instructions != "" {

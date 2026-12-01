@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/openai/openai-go"
@@ -25,10 +26,12 @@ type Config struct {
 	EnableThinking bool
 }
 
-// Client talks to a single vLLM endpoint.
+// Client talks to a single vLLM endpoint. It is safe for concurrent use.
 type Client struct {
 	api openai.Client
 	cfg Config
+
+	modelMu sync.Mutex // guards cfg.Model, which concurrent calls may detect at once
 }
 
 // Result is the outcome of one completion.
@@ -59,6 +62,8 @@ func New(cfg Config) *Client {
 // Model returns the configured model, asking the server for its first model
 // when none was configured.
 func (c *Client) Model(ctx context.Context) (string, error) {
+	c.modelMu.Lock()
+	defer c.modelMu.Unlock()
 	if c.cfg.Model != "" {
 		return c.cfg.Model, nil
 	}
