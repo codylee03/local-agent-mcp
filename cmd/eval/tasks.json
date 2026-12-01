@@ -45,6 +45,6 @@
    "args": {"task": "Write a one-line Conventional Commits message for this diff. Output only the message.", "context": "--- a/client.go\n+++ b/client.go\n@@ func Get(url string) (*Response, error) {\n-\treturn http.Get(url)\n+\tctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)\n+\tdefer cancel()\n+\treq, _ := http.NewRequestWithContext(ctx, \"GET\", url, nil)\n+\treturn http.DefaultClient.Do(req)\n"},
    "check": {"all": ["^(feat|fix|refactor|perf|chore)(\\([^)]*\\))?: "], "any": ["timeout"]}},
   {"id": "delegate-extract-funcs", "tool": "delegate_task", "corpus": "fixture",
-   "args": {"task": "List the names of all exported functions in this Go code, one per line, nothing else.", "context": "package x\n\nfunc Open(p string) error { return nil }\nfunc close() {}\nfunc (s *Store) Put(k, v string) {}\nfunc ParseAll(r io.Reader) ([]Item, error) { return nil, nil }\nvar Default = New()\nfunc New() *Store { return &Store{} }\n"},
+   "args": {"task": "List the names of all exported functions and methods in this Go code, one per line, nothing else.", "context": "package x\n\nfunc Open(p string) error { return nil }\nfunc close() {}\nfunc (s *Store) Put(k, v string) {}\nfunc ParseAll(r io.Reader) ([]Item, error) { return nil, nil }\nvar Default = New()\nfunc New() *Store { return &Store{} }\n"},
    "check": {"all": ["\\bOpen\\b", "\\bPut\\b", "\\bParseAll\\b", "\\bNew\\b"], "none": ["^\\s*-?\\s*close\\s*$"]}}
 ]
