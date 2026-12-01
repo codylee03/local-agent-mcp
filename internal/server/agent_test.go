@@ -166,7 +166,7 @@ func TestToolErrorsGoBackToModel(t *testing.T) {
 		toolCall("1", "no_such_tool", `{}`),
 		toolCall("2", "read_file", `{"path":"../../etc/passwd"}`),
 		toolCall("3", "run_command", `{"command":"rm -rf /"}`),
-		answer("done"),
+		answer("done\nCONFIDENCE: low - nothing worked"),
 	}, 10)
 
 	out := callAgent(t, cs, "generate_tests", map[string]any{"target": "pkg/config.go"})
@@ -190,7 +190,7 @@ func TestGenerateTestsWritesAndRuns(t *testing.T) {
 	cs, _, root := agentSession(t, []string{
 		toolCall("1", "write_file", `{"path":"pkg/config_test.go","content":"package pkg\n"}`),
 		toolCall("2", "run_command", `{"command":"echo ok"}`),
-		answer("wrote pkg/config_test.go; tests pass"),
+		answer("wrote pkg/config_test.go; tests pass\nCONFIDENCE: high - ran them"),
 	}, 10)
 
 	out := callAgent(t, cs, "generate_tests", map[string]any{"target": "pkg/config.go", "test_command": "echo ok"})
@@ -202,5 +202,24 @@ func TestGenerateTestsWritesAndRuns(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "pkg", "config_test.go")); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestMissingConfidenceIsRequested(t *testing.T) {
+	cs, sv, _ := agentSession(t, []string{
+		answer("pkg/config.go:3 - ParseConfig"),
+		answer("CONFIDENCE: medium - only grepped"),
+	}, 10)
+
+	out := callAgent(t, cs, "search_code", map[string]any{"query": "ParseConfig"})
+	if out.Answer != "pkg/config.go:3 - ParseConfig" || out.Confidence != "medium" || out.Steps != 2 {
+		t.Errorf("out = %+v", out)
+	}
+	if _, ok := sv.requests[1]["tools"]; ok {
+		t.Error("follow-up request should offer no tools")
+	}
+	task := sv.requests[0]["messages"].([]any)[1].(map[string]any)["content"].(string)
+	if !strings.Contains(task, "Remember: your final reply must end with the line") {
+		t.Errorf("task lacks confidence reminder: %q", task)
 	}
 }

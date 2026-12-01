@@ -26,7 +26,12 @@ type Config struct {
 // New builds the MCP server around a vLLM client.
 func New(client *llm.Client, cfg Config) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "local-agent", Version: Version}, &mcp.ServerOptions{Instructions: Instructions})
-	h := &handlers{llm: client, cfg: cfg, agent: &agent.Agent{LLM: client, MaxSteps: cfg.MaxSteps}}
+	h := &handlers{llm: client, cfg: cfg, agent: &agent.Agent{LLM: client, MaxSteps: cfg.MaxSteps, FollowUp: func(answer string) string {
+		if missingConfidence(answer) {
+			return confidenceFollowUp
+		}
+		return ""
+	}}}
 
 	mcp.AddTool(s, &mcp.Tool{Name: "delegate_task", Description: delegateDescription}, h.delegate)
 	mcp.AddTool(s, &mcp.Tool{Name: "summarize", Description: summarizeDescription}, h.summarize)
@@ -104,7 +109,7 @@ func (h *handlers) delegate(ctx context.Context, _ *mcp.CallToolRequest, in Dele
 	if in.Context != "" {
 		user += "\n\n<context>\n" + in.Context + "\n</context>"
 	}
-	res, err := h.llm.Complete(ctx, delegateSystem, user)
+	res, err := h.llm.Complete(ctx, delegateSystem, user+confidenceReminder)
 	if err != nil {
 		return errorResult("local LLM call failed: " + err.Error()), DelegateOutput{}, nil
 	}
@@ -158,7 +163,7 @@ func (h *handlers) run(ctx context.Context, system, task string, write bool) (*m
 	if write {
 		tools = append(tools, agent.WriteTools(ws)...)
 	}
-	res, err := h.agent.Run(ctx, agentSystemBase+"\n\n"+system, task, tools)
+	res, err := h.agent.Run(ctx, agentSystemBase+"\n\n"+system, task+confidenceReminder, tools)
 	if err != nil {
 		return errorResult("local agent failed: " + err.Error()), AgentOutput{}, nil
 	}
