@@ -101,13 +101,16 @@ func TestSearchCodeLoop(t *testing.T) {
 	cs, sv, _ := agentSession(t, []string{
 		toolCall("1", "grep", `{"pattern":"ParseConfig"}`),
 		toolCall("2", "read_file", `{"path":"pkg/config.go"}`),
-		answer("<think>internal</think>\n pkg/config.go:3 - ParseConfig is defined here\n"),
+		answer("<think>internal</think>\n pkg/config.go:3 - ParseConfig is defined here\nCONFIDENCE: high - confirmed with read_file\n"),
 	}, 10)
 
 	out := callAgent(t, cs, "search_code", map[string]any{"query": "where is ParseConfig defined"})
 
 	if out.Answer != "pkg/config.go:3 - ParseConfig is defined here" {
 		t.Errorf("answer = %q", out.Answer)
+	}
+	if out.Confidence != "high" || out.ConfidenceNote != "confirmed with read_file" {
+		t.Errorf("confidence = %q / %q", out.Confidence, out.ConfidenceNote)
 	}
 	if out.Steps != 3 || out.StoppedEarly {
 		t.Errorf("steps = %d, stopped early = %v", out.Steps, out.StoppedEarly)
@@ -143,12 +146,15 @@ func TestStepLimitForcesAnswer(t *testing.T) {
 	cs, sv, _ := agentSession(t, []string{
 		toolCall("1", "list_dir", `{}`),
 		toolCall("2", "list_dir", `{"path":"pkg"}`),
-		answer("partial answer"),
+		answer("partial answer\nCONFIDENCE: high - looks fine"),
 	}, 2)
 
 	out := callAgent(t, cs, "summarize", map[string]any{"paths": []string{"pkg"}})
 	if !out.StoppedEarly || out.Answer != "partial answer" || out.Steps != 3 {
 		t.Errorf("out = %+v", out)
+	}
+	if out.Confidence != "low" {
+		t.Errorf("confidence = %q, want low when stopped early", out.Confidence)
 	}
 	if _, ok := sv.requests[2]["tools"]; ok {
 		t.Error("final forced-answer request should offer no tools")
