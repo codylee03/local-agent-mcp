@@ -135,7 +135,7 @@ go run ./cmd/mcp-call search_code '{"query":"where is the agent loop"}'
 
 `mcp-call` calls `run_parallel` the same way, with a `tasks` list.
 
-Server logs, including each internal tool call, go to stderr.
+Add `-v` to also see the server's logs, including each internal tool call (`go run ./cmd/mcp-call -v search_code ...`). Claude Code never shows these logs to the model.
 
 ## Evaluate
 
