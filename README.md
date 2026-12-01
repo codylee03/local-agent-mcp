@@ -39,7 +39,7 @@ All settings are environment variables.
 | `VLLM_API_KEY` | `EMPTY` | Value of vLLM's `--api-key`, if set |
 | `VLLM_MAX_TOKENS` | `4096` | Max generated tokens per call |
 | `VLLM_TIMEOUT_SECONDS` | `300` | Per-call timeout |
-| `VLLM_ENABLE_THINKING` | `false` | Sets the chat template's `enable_thinking` (Qwen3 and similar); off is faster for simple tasks |
+| `VLLM_ENABLE_THINKING` | `summarize` | Tools whose calls set the chat template's `enable_thinking` (Qwen3 and similar): `true` for all, `false` for none, or a comma-separated list such as `summarize,search_code`. In our eval, thinking fixed summaries that missed key APIs but made other tools 2 to 5 times slower without improving them. |
 | `AGENT_ROOT` | current directory | Project directory the agent may access |
 | `AGENT_MAX_STEPS` | `15` | Model calls per agent run |
 | `AGENT_ALLOWED_COMMANDS` | `go test,go vet,go build,npm test,npx jest,npx vitest,pytest,python -m pytest,cargo test,make test` | Comma-separated command prefixes `run_command` accepts |

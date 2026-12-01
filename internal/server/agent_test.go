@@ -58,7 +58,7 @@ func answer(text string) string {
 	return `{"role":"assistant","content":` + string(b) + `}`
 }
 
-func agentSession(t *testing.T, replies []string, maxSteps int) (*mcp.ClientSession, *scriptedVLLM, string) {
+func agentSession(t *testing.T, replies []string, maxSteps int, thinking ...string) (*mcp.ClientSession, *scriptedVLLM, string) {
 	t.Helper()
 	root := t.TempDir()
 	os.MkdirAll(filepath.Join(root, "pkg"), 0o755)
@@ -68,7 +68,11 @@ func agentSession(t *testing.T, replies []string, maxSteps int) (*mcp.ClientSess
 	ts := httptest.NewServer(sv.handler(t))
 	t.Cleanup(ts.Close)
 
-	srv := New(llm.New(llm.Config{BaseURL: ts.URL + "/v1"}), Config{Root: root, AllowedCommands: []string{"echo"}, MaxSteps: maxSteps})
+	think := map[string]bool{}
+	for _, tool := range thinking {
+		think[tool] = true
+	}
+	srv := New(llm.New(llm.Config{BaseURL: ts.URL + "/v1"}), Config{Root: root, AllowedCommands: []string{"echo"}, MaxSteps: maxSteps, ThinkingTools: think})
 	st, ct := mcp.NewInMemoryTransports()
 	ctx := context.Background()
 	if _, err := srv.Connect(ctx, st, nil); err != nil {
@@ -240,5 +244,22 @@ func TestDelegateMissingConfidenceIsRequested(t *testing.T) {
 	json.Unmarshal(b, &out)
 	if out.Answer != "fix(client): add timeout" || out.Confidence != "high" || len(sv.requests) != 2 {
 		t.Errorf("out = %+v, requests = %d", out, len(sv.requests))
+	}
+}
+
+func TestThinkingPerTool(t *testing.T) {
+	cs, sv, _ := agentSession(t, []string{
+		answer("summary\nCONFIDENCE: high - read it"),
+		answer("pkg/config.go:3\nCONFIDENCE: high - grepped"),
+	}, 10, "summarize")
+
+	callAgent(t, cs, "summarize", map[string]any{"paths": []string{"pkg"}})
+	callAgent(t, cs, "search_code", map[string]any{"query": "ParseConfig"})
+
+	for i, want := range []bool{true, false} {
+		kw := sv.requests[i]["chat_template_kwargs"].(map[string]any)
+		if kw["enable_thinking"] != want {
+			t.Errorf("request %d enable_thinking = %v, want %v", i, kw["enable_thinking"], want)
+		}
 	}
 }

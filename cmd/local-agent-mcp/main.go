@@ -24,12 +24,11 @@ func main() {
 	log.SetPrefix("local-agent-mcp: ")
 
 	cfg := llm.Config{
-		BaseURL:        getenv("VLLM_BASE_URL", "http://localhost:8000/v1"),
-		APIKey:         os.Getenv("VLLM_API_KEY"),
-		Model:          os.Getenv("VLLM_MODEL"),
-		MaxTokens:      int64(getenvInt("VLLM_MAX_TOKENS", 4096)),
-		Timeout:        time.Duration(getenvInt("VLLM_TIMEOUT_SECONDS", 300)) * time.Second,
-		EnableThinking: getenvBool("VLLM_ENABLE_THINKING", false),
+		BaseURL:   getenv("VLLM_BASE_URL", "http://localhost:8000/v1"),
+		APIKey:    os.Getenv("VLLM_API_KEY"),
+		Model:     os.Getenv("VLLM_MODEL"),
+		MaxTokens: int64(getenvInt("VLLM_MAX_TOKENS", 4096)),
+		Timeout:   time.Duration(getenvInt("VLLM_TIMEOUT_SECONDS", 300)) * time.Second,
 	}
 
 	// Claude Code starts stdio servers in the project directory.
@@ -46,6 +45,7 @@ func main() {
 		Root:            root,
 		AllowedCommands: strings.Split(getenv("AGENT_ALLOWED_COMMANDS", defaultAllowedCommands), ","),
 		MaxSteps:        getenvInt("AGENT_MAX_STEPS", 15),
+		ThinkingTools:   thinkingTools(getenv("VLLM_ENABLE_THINKING", "summarize")),
 	})
 	if err := s.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
 		log.Fatal(err)
@@ -71,14 +71,31 @@ func getenvInt(key string, def int) int {
 	return n
 }
 
-func getenvBool(key string, def bool) bool {
-	v := os.Getenv(key)
-	if v == "" {
-		return def
+// thinkingTools parses VLLM_ENABLE_THINKING: "true" (every tool), "false"
+// (none) or a comma-separated list of tool names.
+func thinkingTools(v string) map[string]bool {
+	on := map[string]bool{}
+	if b, err := strconv.ParseBool(v); err == nil {
+		if b {
+			for _, t := range server.ToolNames {
+				on[t] = true
+			}
+		}
+		return on
 	}
-	b, err := strconv.ParseBool(v)
-	if err != nil {
-		log.Fatalf("%s must be true or false, got %q", key, v)
+	known := map[string]bool{}
+	for _, t := range server.ToolNames {
+		known[t] = true
 	}
-	return b
+	for _, t := range strings.Split(v, ",") {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		if !known[t] {
+			log.Fatalf("VLLM_ENABLE_THINKING: unknown tool %q (use true, false or a list of: %s)", t, strings.Join(server.ToolNames, ", "))
+		}
+		on[t] = true
+	}
+	return on
 }
