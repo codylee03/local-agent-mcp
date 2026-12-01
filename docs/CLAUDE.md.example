@@ -15,6 +15,7 @@ Delegate:
 - Finding where something is defined, used or configured when it may take several searches: `search_code`
 - Routine unit tests for one file: `generate_tests`
 - Rewriting, reformatting or drafting text you already have: `delegate_task`
+- Several of the above that do not depend on each other: one `run_parallel` call, which runs them at the same time
 
 Do it yourself:
 - Design decisions, debugging subtle behavior, security-sensitive code, multi-file changes

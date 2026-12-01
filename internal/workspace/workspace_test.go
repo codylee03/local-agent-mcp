@@ -96,3 +96,35 @@ func TestRunCommand(t *testing.T) {
 		t.Errorf("commands = %v", cmds)
 	}
 }
+
+func TestFileClaims(t *testing.T) {
+	root := t.TempDir()
+	claims := NewFileClaims()
+	a, _ := New(root, nil)
+	b, _ := New(root, nil)
+	a.Claims, b.Claims = claims, claims
+
+	if _, err := a.WriteFile("pkg/x_test.go", "a1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.WriteFile("pkg/x_test.go", "a2"); err != nil {
+		t.Errorf("owner rewriting its own file: %v", err)
+	}
+	if _, err := b.WriteFile("pkg/x_test.go", "b"); err == nil || !strings.Contains(err.Error(), "another local agent") {
+		t.Errorf("second agent writing a claimed file: err = %v", err)
+	}
+	if _, err := b.WriteFile("pkg/y_test.go", "b"); err != nil {
+		t.Errorf("second agent writing its own file: %v", err)
+	}
+	if data, _ := os.ReadFile(filepath.Join(root, "pkg", "x_test.go")); string(data) != "a2" {
+		t.Errorf("claimed file content = %q", data)
+	}
+	if _, written, _ := b.Activity(); len(written) != 1 || written[0] != "pkg/y_test.go" {
+		t.Errorf("rejected write recorded: %v", written)
+	}
+
+	a.Close()
+	if _, err := b.WriteFile("pkg/x_test.go", "b"); err != nil {
+		t.Errorf("write after owner closed: %v", err)
+	}
+}

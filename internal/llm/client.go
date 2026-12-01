@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/openai/openai-go"
@@ -25,10 +26,19 @@ type Config struct {
 	EnableThinking bool
 }
 
-// Client talks to a single vLLM endpoint.
+// Client talks to a single vLLM endpoint. It is safe for concurrent use.
 type Client struct {
 	api openai.Client
 	cfg Config
+
+	detected *detectedModel // shared by copies from WithThinking
+}
+
+// detectedModel caches the model name read from /models. Concurrent first
+// calls may detect it at once, so it is guarded.
+type detectedModel struct {
+	mu   sync.Mutex
+	name string
 }
 
 // Result is the outcome of one completion.
@@ -53,7 +63,7 @@ func New(cfg Config) *Client {
 		option.WithAPIKey(cfg.APIKey),
 		option.WithMaxRetries(1),
 	)
-	return &Client{api: api, cfg: cfg}
+	return &Client{api: api, cfg: cfg, detected: &detectedModel{}}
 }
 
 // WithThinking returns a client that shares this one's connection but sends
@@ -70,6 +80,11 @@ func (c *Client) Model(ctx context.Context) (string, error) {
 	if c.cfg.Model != "" {
 		return c.cfg.Model, nil
 	}
+	c.detected.mu.Lock()
+	defer c.detected.mu.Unlock()
+	if c.detected.name != "" {
+		return c.detected.name, nil
+	}
 	page, err := c.api.Models.List(ctx)
 	if err != nil {
 		return "", fmt.Errorf("list models at %s: %w", c.cfg.BaseURL, err)
@@ -77,8 +92,8 @@ func (c *Client) Model(ctx context.Context) (string, error) {
 	if len(page.Data) == 0 {
 		return "", errors.New("vLLM server reports no models; set VLLM_MODEL")
 	}
-	c.cfg.Model = page.Data[0].ID
-	return c.cfg.Model, nil
+	c.detected.name = page.Data[0].ID
+	return c.detected.name, nil
 }
 
 // Chat sends one chat completion request. tools may be nil.

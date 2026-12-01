@@ -41,6 +41,10 @@ var skipDirs = map[string]bool{
 type Workspace struct {
 	Root            string
 	AllowedCommands [][]string // command prefixes, e.g. {"go","test"}
+	// Claims, if set, is shared by workspaces of agents running at the same
+	// time, so two of them cannot write the same file. Call Close when the
+	// agent finishes to release its files.
+	Claims *FileClaims
 
 	mu       sync.Mutex
 	read     map[string]bool
@@ -288,6 +292,11 @@ func (w *Workspace) WriteFile(path, content string) (string, error) {
 	if abs == w.Root {
 		return "", errors.New("path must name a file")
 	}
+	if w.Claims != nil {
+		if err := w.Claims.claim(w.relPath(abs), w); err != nil {
+			return "", err
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return "", err
 	}
@@ -298,6 +307,45 @@ func (w *Workspace) WriteFile(path, content string) (string, error) {
 	w.written[w.relPath(abs)] = true
 	w.mu.Unlock()
 	return fmt.Sprintf("wrote %d bytes to %s", len(content), w.relPath(abs)), nil
+}
+
+// Close releases the files this workspace claimed.
+func (w *Workspace) Close() {
+	if w.Claims != nil {
+		w.Claims.releaseAll(w)
+	}
+}
+
+// FileClaims records which running agent owns each written file, so agents
+// working in parallel cannot overwrite each other's files.
+type FileClaims struct {
+	mu    sync.Mutex
+	owner map[string]*Workspace
+}
+
+// NewFileClaims returns an empty claim table.
+func NewFileClaims() *FileClaims {
+	return &FileClaims{owner: map[string]*Workspace{}}
+}
+
+func (c *FileClaims) claim(path string, w *Workspace) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if o, ok := c.owner[path]; ok && o != w {
+		return fmt.Errorf("%s is being written by another local agent running in parallel; write a different file", path)
+	}
+	c.owner[path] = w
+	return nil
+}
+
+func (c *FileClaims) releaseAll(w *Workspace) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for p, o := range c.owner {
+		if o == w {
+			delete(c.owner, p)
+		}
+	}
 }
 
 // RunCommand runs an allow-listed command in the workspace root without a

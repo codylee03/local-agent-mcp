@@ -45,6 +45,7 @@ func main() {
 		Root:            root,
 		AllowedCommands: strings.Split(getenv("AGENT_ALLOWED_COMMANDS", defaultAllowedCommands), ","),
 		MaxSteps:        getenvInt("AGENT_MAX_STEPS", 15),
+		MaxParallel:     getenvInt("AGENT_MAX_PARALLEL", server.DefaultMaxParallel),
 		ThinkingTools:   thinkingTools(getenv("VLLM_ENABLE_THINKING", "summarize")),
 	})
 	if err := s.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
