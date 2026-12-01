@@ -95,6 +95,8 @@ Several agents can run at once. Every tool call is handled in its own goroutine,
 
 It returns each task's result in order (with its own confidence footer) and a `[local-agent parallel tasks=3 failed=0 duration_ms=...]` line. A task that fails does not stop the others. Up to 16 tasks per call.
 
+The structured result holds each answer once: a task that succeeded has the tool's own `output` (answer, confidence, `files_written` and the rest), one that failed has an `error`. Claude Code reads the structured result instead of the text, so repeating each task's text there would make Claude read every answer twice.
+
 Safety when agents overlap:
 
 - At most `AGENT_MAX_PARALLEL` calls use the model at once, across `run_parallel` and separate calls; the rest queue. vLLM batches concurrent requests, so a few at once is usually much faster in total than one after another.

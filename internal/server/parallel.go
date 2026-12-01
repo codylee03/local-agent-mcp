@@ -86,7 +86,7 @@ Each task names one of: summarize, search_code, generate_tests, delegate_task, w
 
 generate_tests tasks must have different targets; targets in the same directory run one after another so their test runs do not collide, and no two agents can write the same file.
 
-Returns each task's result in order, each with its own confidence footer. Check every result as you would a single call.`
+Returns each task's result in order. A task that succeeded carries that tool's own output (answer, confidence, stopped_early, files_written and the rest); one that failed carries an error instead. Check every result as you would a single call.`
 
 // ParallelTask is one entry of run_parallel.
 type ParallelTask struct {
@@ -99,13 +99,16 @@ type ParallelInput struct {
 	Tasks []ParallelTask `json:"tasks" jsonschema:"Independent tasks to run concurrently"`
 }
 
-// ParallelResult is the outcome of one task.
+// ParallelResult is the outcome of one task: the tool's structured output if
+// it succeeded, the error text if it failed, never both. Claude Code reads
+// the structured content of a result in place of its text, so also carrying
+// each task's text here would put every answer in front of it twice.
 type ParallelResult struct {
 	Index   int    `json:"index" jsonschema:"Position in tasks, from 1"`
 	Tool    string `json:"tool"`
 	IsError bool   `json:"is_error"`
-	Text    string `json:"text" jsonschema:"What the tool alone would have returned, including its footer"`
-	Output  any    `json:"output,omitempty" jsonschema:"The tool's structured output"`
+	Error   string `json:"error,omitempty" jsonschema:"Why the task failed; set only when is_error is true"`
+	Output  any    `json:"output,omitempty" jsonschema:"The tool's structured output when the task succeeded, including answer and confidence"`
 }
 
 // ParallelOutput is the structured result of run_parallel.
@@ -175,6 +178,7 @@ func (h *handlers) runParallel(ctx context.Context, _ *mcp.CallToolRequest, in P
 
 	start := time.Now()
 	results := make([]ParallelResult, len(in.Tasks))
+	texts := make([]string, len(in.Tasks)) // for the text content only
 	var wg sync.WaitGroup
 	for i, t := range in.Tasks {
 		wg.Add(1)
@@ -182,29 +186,31 @@ func (h *handlers) runParallel(ctx context.Context, _ *mcp.CallToolRequest, in P
 			defer wg.Done()
 			r := ParallelResult{Index: i + 1, Tool: t.Tool}
 			res, out, err := tools[t.Tool](ctx, raws[i])
-			switch {
-			case err != nil:
-				r.IsError, r.Text = true, err.Error()
-			default:
-				r.IsError, r.Text = res.IsError, resultText(res)
-				if !res.IsError {
-					r.Output = out
-				}
+			var text string
+			if err != nil {
+				text = err.Error()
+			} else {
+				text = resultText(res)
 			}
-			results[i] = r
+			if err != nil || res.IsError {
+				r.IsError, r.Error = true, text
+			} else {
+				r.Output = out
+			}
+			results[i], texts[i] = r, text
 		}()
 	}
 	wg.Wait()
 
 	out := ParallelOutput{Results: results, DurationMs: time.Since(start).Milliseconds()}
 	var b strings.Builder
-	for _, r := range results {
+	for i, r := range results {
 		status := ""
 		if r.IsError {
 			out.Failed++
 			status = " (failed)"
 		}
-		fmt.Fprintf(&b, "## Task %d: %s%s\n\n%s\n\n", r.Index, r.Tool, status, r.Text)
+		fmt.Fprintf(&b, "## Task %d: %s%s\n\n%s\n\n", r.Index, r.Tool, status, texts[i])
 	}
 	fmt.Fprintf(&b, "[local-agent parallel tasks=%d failed=%d duration_ms=%d]", len(results), out.Failed, out.DurationMs)
 	return textResult(b.String()), out, nil
