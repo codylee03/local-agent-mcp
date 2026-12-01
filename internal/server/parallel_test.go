@@ -129,7 +129,7 @@ func TestRunParallelRespectsLimit(t *testing.T) {
 		t.Fatalf("result = %+v", out)
 	}
 	for i, r := range out.Results {
-		if r.Index != i+1 || !strings.Contains(r.Text, fmt.Sprintf("done: task %d", i+1)) {
+		if r.Index != i+1 || !strings.Contains(answerOf(r), fmt.Sprintf("done: task %d", i+1)) {
 			t.Errorf("result %d out of order or wrong: %+v", i, r)
 		}
 	}
@@ -142,6 +142,51 @@ func TestRunParallelRespectsLimit(t *testing.T) {
 	}
 	text := res.Content[0].(*mcp.TextContent).Text
 	if !strings.Contains(text, "## Task 5: delegate_task") || !strings.Contains(text, "[local-agent parallel tasks=5 failed=0") {
+		t.Errorf("text = %s", text)
+	}
+}
+
+// answerOf returns the answer in a task's structured output.
+func answerOf(r ParallelResult) string {
+	var o struct {
+		Answer string `json:"answer"`
+	}
+	b, _ := json.Marshal(r.Output)
+	json.Unmarshal(b, &o)
+	return o.Answer
+}
+
+// Claude Code reads the structured content in place of the text, so each
+// answer must appear there once, not also as a copy of the task's text.
+func TestRunParallelAnswerAppearsOnce(t *testing.T) {
+	fake := &concurrentVLLM{reply: echoTask}
+	cs, _ := parallelSession(t, fake, 2)
+
+	res, out := callParallel(t, cs, []map[string]any{
+		{"tool": "delegate_task", "arguments": map[string]any{"task": "alpha"}},
+		{"tool": "search_code", "arguments": map[string]any{"query": "beta"}},
+		{"tool": "search_code", "arguments": map[string]any{"query": ""}},
+	})
+	if res.IsError || out.Failed != 1 {
+		t.Fatalf("out = %+v", out)
+	}
+	b, _ := json.Marshal(res.StructuredContent)
+	for _, want := range []string{"done: alpha", "done: Find in the code: beta"} {
+		if n := strings.Count(string(b), want); n != 1 {
+			t.Errorf("%q appears %d times in structured content, want 1:\n%s", want, n, b)
+		}
+	}
+	for _, r := range out.Results[:2] {
+		if r.Error != "" || answerOf(r) == "" {
+			t.Errorf("task %d: success should carry output only: %+v", r.Index, r)
+		}
+	}
+	if r := out.Results[2]; r.Output != nil || !strings.Contains(r.Error, "query must not be empty") {
+		t.Errorf("task 3: failure should carry error only: %+v", r)
+	}
+	// The text content still shows each task with its footer.
+	text := res.Content[0].(*mcp.TextContent).Text
+	if strings.Count(text, "[local-agent confidence=") != 2 || !strings.Contains(text, "## Task 3: search_code (failed)") {
 		t.Errorf("text = %s", text)
 	}
 }
@@ -198,8 +243,8 @@ func TestRunParallelValidation(t *testing.T) {
 	if res.IsError || out.Failed != 2 || out.Results[0].IsError || !out.Results[1].IsError || !out.Results[2].IsError {
 		t.Fatalf("out = %+v", out)
 	}
-	if !strings.Contains(out.Results[1].Text, `unknown field "tsk"`) {
-		t.Errorf("typo error = %q", out.Results[1].Text)
+	if !strings.Contains(out.Results[1].Error, `unknown field "tsk"`) {
+		t.Errorf("typo error = %q", out.Results[1].Error)
 	}
 }
 
